@@ -8,3 +8,6 @@
 .env*
 /.tools
 .DS_Store
+keys/
+policy.lines
+trust.json

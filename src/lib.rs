@@ -204,12 +204,20 @@ impl Tunnel {
         }
     }
     pub async fn forward(&self, route: Route, dev: &tun::AsyncDevice) -> Result<()> {
+        self.forward_if(route, dev, |_, _| true).await
+    }
+    pub async fn forward_if(
+        &self,
+        route: Route,
+        dev: &tun::AsyncDevice,
+        mut allow: impl FnMut(&[u8], bool) -> bool,
+    ) -> Result<()> {
         let mut tx = [0u8; MTU as usize + 1];
         let mut rx = [0u8; MTU as usize];
         loop {
             tokio::select! {
-                n=dev.recv(&mut tx)=>{ self.send(route,&tx[..n?])?; }
-                n=self.recv(route,&mut rx)=>{let n=n?;ensure!(dev.send(&rx[..n]).await?==n,"short TUN write");}
+                n=dev.recv(&mut tx)=>{ let packet=&tx[..n?];if route.allows(packet)&&allow(packet,true){self.0.send_datagram(packet.to_vec().into())?;} }
+                n=self.recv(route,&mut rx)=>{let n=n?;if !allow(&rx[..n],false){continue;}ensure!(dev.send(&rx[..n]).await?==n,"short TUN write");}
             }
         }
     }

@@ -10,7 +10,7 @@ struct Snapshot: Decodable {
         switch s.state {
         case "up": return ("lock.shield.fill", s.state)
         case "connecting", "retrying", "reloading": return ("arrow.triangle.2.circlepath", s.state)
-        case "down", "unconfigured": return ("shield.slash", s.state)
+        case "down", "unconfigured", "denied": return ("shield.slash", s.state)
         default: return ("questionmark.circle", "unknown")
         }
     }

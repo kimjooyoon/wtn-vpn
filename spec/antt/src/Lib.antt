@@ -17,3 +17,25 @@ no_charge_after_refund s = elim s [ ]
 
 pub no_unfunded_pass : Step idle active → ⊥
 no_unfunded_pass s = elim s [ ]
+
+pub data Decision : Type 0 where
+  denied : Decision
+  valid : Decision
+  revoked : Decision
+  expired : Decision
+  exhausted : Decision
+
+pub data Forward : Decision → Type 0 where
+  admit : Forward valid
+
+pub no_denied_forward : Forward denied → ⊥
+no_denied_forward s = elim s [ ]
+
+pub no_revoked_forward : Forward revoked → ⊥
+no_revoked_forward s = elim s [ ]
+
+pub no_expired_forward : Forward expired → ⊥
+no_expired_forward s = elim s [ ]
+
+pub no_exhausted_forward : Forward exhausted → ⊥
+no_exhausted_forward s = elim s [ ]

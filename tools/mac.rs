@@ -13,7 +13,15 @@ fn main() {
     assert_eq!(std::env::consts::OS, "macos", "requires macOS");
     run(
         "cargo",
-        &["build", "--locked", "--release", "-p", "wtn-vpn"],
+        &[
+            "build",
+            "--locked",
+            "--release",
+            "--features",
+            "managed",
+            "-p",
+            "wtn-vpn",
+        ],
     );
     let stage = Path::new("target").join(format!("mac-{}", std::process::id()));
     fs::create_dir(&stage).unwrap();

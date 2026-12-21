@@ -1,82 +1,124 @@
 use super::*;
-use std::{
-    io::{Read, Write},
-    net::Ipv4Addr,
-    os::unix::fs::MetadataExt,
-};
+use std::{io::Write, os::unix::fs::MetadataExt};
 use tempfile::NamedTempFile;
 use tokio::{
     signal::unix::{SignalKind, signal},
-    time::{Instant, sleep, timeout},
+    time::{sleep, timeout},
 };
 
 const HOME: &str = "/Library/WTNVPN/config";
 const STATUS: &str = "/private/var/run/io.github.kimjooyoon.wtn-vpn.json";
 
-#[derive(serde::Deserialize)]
+use policy::{Grant, hash};
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
-    local: Ipv4Addr,
-    remote: Ipv4Addr,
-    endpoint: SocketAddr,
-    peer_sha256: String,
+struct Trust {
+    organization: String,
+    department: String,
+    length: usize,
+    digest: String,
+    #[serde(default)]
+    attempts: u16,
 }
 
-impl Profile {
-    fn parse(input: impl Read) -> Result<Self> {
-        let mut bytes = Vec::new();
-        input.take(4097).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 4096, "profile exceeds 4096 bytes");
-        let p: Self = serde_json::from_slice(&bytes)?;
-        p.route()?;
-        ensure!(
-            p.peer_sha256.len() == 64
-                && p.peer_sha256
-                    .bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-            "expected lowercase SHA256"
-        );
-        let ip = p.endpoint.ip();
-        ensure!(
-            p.endpoint.port() != 0 && !ip.is_unspecified() && !ip.is_multicast(),
-            "invalid endpoint"
-        );
-        if let std::net::IpAddr::V4(addr) = ip.to_canonical() {
-            ensure!(
-                u32::from(addr) >> 2 != u32::from(p.local) >> 2 && !addr.is_broadcast(),
-                "endpoint overlaps tunnel or broadcast"
-            );
-        }
-        Ok(p)
-    }
-    fn route(&self) -> Result<Route> {
-        Route::new(self.local, self.remote)
-    }
-}
+type Stamp = Vec<(u64, i64, i64, u64)>;
 
-fn load(home: &Path, uid: u32) -> Result<(Profile, Credentials)> {
-    for name in ["", "profile.json", "private.key", "public.der", "peer.der"] {
+fn stamp(home: &Path, uid: u32) -> Result<Stamp> {
+    [
+        "",
+        "trust.json",
+        "policy.lines",
+        "private.key",
+        "public.der",
+        "peer.der",
+    ]
+    .iter()
+    .map(|name| {
         let path = if name.is_empty() {
             home.to_owned()
         } else {
             home.join(name)
         };
         let m = fs::symlink_metadata(path)?;
+        let limit = if *name == "policy.lines" {
+            policy::MAX as u64
+        } else {
+            16384
+        };
         ensure!(
             m.uid() == uid
                 && m.mode() & 0o077 == 0
                 && if name.is_empty() {
                     m.is_dir()
                 } else {
-                    m.is_file() && m.len() <= 16384
+                    m.is_file() && m.len() <= limit
                 },
             "unsafe managed file"
         );
+        Ok((m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
+    })
+    .collect()
+}
+
+struct Access {
+    grant: Grant,
+    keys: Credentials,
+    issued: u64,
+    expires: u64,
+    stamp: Stamp,
+    digest: String,
+}
+
+fn load(home: &Path, uid: u32, clock: u64, reserve: bool) -> Result<Access> {
+    let lock = fs::File::open(home)?;
+    lock.lock()?;
+    let before = stamp(home, uid)?;
+    let file = home.join("trust.json");
+    let mut trust: Trust = serde_json::from_slice(&fs::read(&file)?)?;
+    let bytes = fs::read(home.join("policy.lines"))?;
+    let p = policy::verified(&bytes, trust.length, &trust.digest)?;
+    ensure!(p.organization == trust.organization, "wrong organization");
+    let mut changed = bytes.len() != trust.length;
+    if changed {
+        trust.length = bytes.len();
+        trust.digest = hash(&bytes);
+        trust.attempts = 0;
     }
-    let p = Profile::parse(fs::File::open(home.join("profile.json"))?)?;
+    let device = hash(&fs::read(home.join("public.der"))?);
+    let grant = p
+        .grants
+        .iter()
+        .find(|g| g.device == device && g.department == trust.department);
+    let eligible = p.live(clock) && grant.is_some() && trust.attempts < p.attempt_limit;
+    if reserve && eligible {
+        trust.attempts += 1;
+        changed = true;
+    }
+    ensure!(
+        stamp(home, uid)? == before,
+        "policy changed during validation"
+    );
+    if reserve && changed {
+        let mut update = NamedTempFile::new_in(home)?;
+        serde_json::to_writer(&mut update, &trust)?;
+        update.as_file().sync_all()?;
+        update.persist(&file)?;
+        lock.sync_all()?;
+    }
+    ensure!(eligible, "denied, expired or budget exhausted");
+    let grant = grant.unwrap().clone();
     let keys = Credentials::read(home, &home.join("peer.der"))?;
-    ensure!(keys.peer_id() == p.peer_sha256, "wrong peer pin");
-    Ok((p, keys))
+    ensure!(keys.peer_id() == grant.peer_sha256, "wrong peer pin");
+    let after = stamp(home, uid)?;
+    ensure!(before[2..] == after[2..], "managed input changed");
+    Ok(Access {
+        grant,
+        keys,
+        issued: p.issued_at,
+        expires: p.expires_at,
+        stamp: after,
+        digest: trust.digest,
+    })
 }
 
 fn now() -> Result<u64> {
@@ -103,65 +145,123 @@ fn status(path: &Path, clock: u64) -> Value {
                 .is_some_and(|age| age <= 15)
         });
     json!({"state":fresh.as_ref().and_then(|v|v["state"].as_str()).unwrap_or("unknown"),
-        "_links":{"profile":{"argv":["wtn-vpn","graph","mac_profile"]}}})
+        "_links":{"self":{"argv":["wtn-vpn","mac","status"]}}})
 }
 
-async fn connect(p: Profile, keys: Credentials, path: &Path, delay: &mut u64) -> Result<()> {
-    let route = p.route()?;
-    let bind = if p.endpoint.is_ipv4() {
+async fn connect(access: &Access, path: &Path, delay: &mut u64) -> Result<()> {
+    let g = &access.grant;
+    let route = Route::new(g.local, g.remote)?;
+    let bind = if g.endpoint.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
-    let ep = keys.dial(bind.parse()?)?;
+    let ep = access.keys.dial(bind.parse()?)?;
     publish(path, "connecting")?;
-    let tunnel = timeout(Duration::from_secs(10), keys.connect(&ep, p.endpoint)).await??;
+    let tunnel = timeout(
+        Duration::from_secs(10),
+        access.keys.connect(&ep, g.endpoint),
+    )
+    .await??;
     let dev = route.device()?;
+    let mut flows = flows::Flows::default();
     *delay = 1;
-    let pump = tunnel.forward(route, &dev);
+    let pump = tunnel.forward_if(route, &dev, |p, out| {
+        flows.allow(g, p, out, std::time::Instant::now())
+    });
     tokio::pin!(pump);
     loop {
         publish(path, "up")?;
-        tokio::select! {
-            r=&mut pump=>return r,
-            _=sleep(Duration::from_secs(5))=>{}
+        tokio::select! {r=&mut pump=>return r,_=sleep(Duration::from_secs(5))=>{}}
+    }
+}
+
+async fn changed(home: &Path, original: Option<&Stamp>) {
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        if stamp(home, 0).ok().as_ref() != original {
+            return;
         }
+    }
+}
+
+async fn modified(home: &Path, access: &Access) {
+    let mut seen = access.stamp.clone();
+    loop {
+        changed(home, Some(&seen)).await;
+        let Ok(next) = stamp(home, 0) else { return };
+        if next[1] != seen[1] || next[3..] != seen[3..] {
+            return;
+        }
+        if next[2] != seen[2]
+            && !fs::read(home.join("policy.lines")).is_ok_and(|b| hash(&b) == access.digest)
+        {
+            return;
+        }
+        seen = next;
     }
 }
 
 async fn supervise(home: &Path, path: &Path) -> Result<()> {
     let mut delay = 1;
     loop {
-        let state = match load(home, 0) {
-            Ok((p, keys)) => {
-                let result = connect(p, keys, path, &mut delay).await;
-                if result.is_err() { "retrying" } else { "down" }
+        let state = match load(home, 0, now()?, true) {
+            Ok(access) => {
+                let until = access.expires.saturating_sub(now()?);
+                let invalid = async {
+                    loop {
+                        if now().map_or(true, |n| n < access.issued || n >= access.expires) {
+                            return;
+                        }
+                        sleep(Duration::from_secs(1)).await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _=modified(home,&access)=>"reloading",
+                    _=invalid=>"denied",
+                    _=sleep(Duration::from_secs(until))=>"denied",
+                    _=connect(&access,path,&mut delay)=>"retrying"
+                }
             }
-            Err(_) => "unconfigured",
+            Err(_) => "denied",
         };
-        let until = Instant::now() + Duration::from_secs(delay);
-        while Instant::now() < until {
-            publish(path, state)?;
-            sleep((until - Instant::now()).min(Duration::from_secs(5))).await;
+        publish(path, state)?;
+        if state == "reloading" {
+            delay = 1;
+            continue;
         }
-        delay = (delay * 2).min(60);
+        let current = stamp(home, 0).ok();
+        let pause = async {
+            loop {
+                sleep(Duration::from_secs(5)).await;
+                if let Err(error) = publish(path, state) {
+                    return error;
+                }
+            }
+        };
+        tokio::select! {
+            _=changed(home,current.as_ref())=>delay=1,
+            _=sleep(Duration::from_secs(delay))=>delay=(delay*2).min(60),
+            e=pause=>return Err(e),
+        }
     }
 }
 
 pub async fn command(action: &str) -> Result<Value> {
     let path = Path::new(STATUS);
     match action {
-        "validate" => {
-            let p = Profile::parse(std::io::stdin().lock())?;
-            Ok(json!({"valid":true,"peer_sha256":p.peer_sha256}))
-        }
         "status" => Ok(status(path, now()?)),
         "check" => {
-            let (_, keys) = load(Path::new(HOME), 0)?;
+            let Access { keys, .. } = load(Path::new(HOME), 0, now()?, false)?;
             keys.dial("127.0.0.1:0".parse()?)?;
             Ok(json!({"configured":true}))
         }
         "daemon" => {
+            let home = Path::new(HOME);
+            if !home.try_exists()? {
+                identity(home)?;
+            }
             let mut stop = signal(SignalKind::terminate())?;
             let mut reload = signal(SignalKind::hangup())?;
             loop {
@@ -180,44 +280,6 @@ pub async fn command(action: &str) -> Result<Value> {
 }
 
 #[test]
-fn managed_profile() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("config");
-    identity(&home).unwrap();
-    let uid = fs::metadata(&home).unwrap().uid();
-    let peer = home.join("peer.der");
-    let server = dir.path().join("server");
-    identity(&server).unwrap();
-    fs::copy(server.join("public.der"), &peer).unwrap();
-    let pin = format!("{:x}", Sha256::digest(fs::read(&peer).unwrap()));
-    let mut p = json!({"local":"10.44.0.2","remote":"10.44.0.1","endpoint":"192.0.2.1:4044","peer_sha256":pin});
-    let config = home.join("profile.json");
-    fs::write(&config, p.to_string()).unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-    load(&home, uid).unwrap();
-    assert!(load(&home, uid.wrapping_add(1)).is_err());
-    for (k, v) in [
-        ("local", "10.44.0.1"),
-        ("endpoint", "10.44.0.3:10"),
-        ("endpoint", "[::]:0"),
-        ("peer_sha256", "bad"),
-        ("command", "run"),
-    ] {
-        let mut invalid = p.clone();
-        invalid[k] = json!(v);
-        assert!(Profile::parse(invalid.to_string().as_bytes()).is_err());
-    }
-    p["peer_sha256"] = json!("0".repeat(64));
-    fs::write(&config, p.to_string()).unwrap();
-    assert!(load(&home, uid).is_err());
-    fs::remove_file(&peer).unwrap();
-    std::os::unix::fs::symlink(server.join("public.der"), &peer).unwrap();
-    p["peer_sha256"] = json!(pin);
-    fs::write(config, p.to_string()).unwrap();
-    assert!(load(&home, uid).is_err());
-}
-
-#[test]
 fn stale_status() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("state");
@@ -233,6 +295,7 @@ fn stale_status() {
 #[tokio::test]
 #[ignore = "ephemeral macOS runner with utun privileges"]
 async fn managed_utun() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let d = tempfile::tempdir()?;
     let home = d.path().join("client");
     let server = d.path().join("server");
@@ -242,11 +305,9 @@ async fn managed_utun() -> Result<()> {
     let keys = Credentials::read(&server, &home.join("public.der"))?;
     let ep = keys.listen("127.0.0.1:0".parse()?)?;
     fs::copy(server.join("public.der"), home.join("peer.der"))?;
-    let pin = format!("{:x}", Sha256::digest(fs::read(home.join("peer.der"))?));
-    let profile = json!({"local":"10.243.179.2","remote":"10.243.179.1","endpoint":ep.local_addr()?,"peer_sha256":pin});
-    let config = home.join("profile.json");
-    fs::write(&config, profile.to_string())?;
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let controller = d.path().join("controller");
+    fs::DirBuilder::new().mode(0o700).create(&controller)?;
+    provision(&home, &controller, ep.local_addr()?, 1, true)?;
     let route = Route::new("10.243.179.1".parse()?, "10.243.179.2".parse()?)?;
     let exercise = async {
         for i in 0..2 {
@@ -256,13 +317,34 @@ async fn managed_utun() -> Result<()> {
             }
             let socket = std::net::UdpSocket::bind("10.243.179.2:0")?;
             let payload = format!("managed-utun-{i}");
+            socket.send_to(b"denied", "10.243.179.1:4045")?;
             socket.send_to(payload.as_bytes(), "10.243.179.1:4044")?;
             let mut buf = [0u8; 1500];
             loop {
                 let len = tunnel.recv(route, &mut buf).await?;
+                ensure!(!buf[..len].ends_with(b"denied"), "blocked port forwarded");
                 if buf[..len].ends_with(payload.as_bytes()) {
                     break;
                 }
+            }
+            if i == 1 {
+                provision(&home, &controller, ep.local_addr()?, 2, false)?;
+                timeout(Duration::from_secs(5), async {
+                    while status(&path, now().unwrap())["state"] != "denied" {
+                        sleep(Duration::from_millis(30)).await;
+                    }
+                })
+                .await?;
+                ensure!(
+                    timeout(Duration::from_secs(5), tunnel.recv(route, &mut buf))
+                        .await?
+                        .is_err(),
+                    "session survived revocation"
+                );
+                ensure!(
+                    timeout(Duration::from_secs(2), ep.accept()).await.is_err(),
+                    "revoked device reconnected"
+                );
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -271,4 +353,86 @@ async fn managed_utun() -> Result<()> {
         r=supervise(&home,&path)=>r,
         result=timeout(Duration::from_secs(45),exercise)=>result?,
     }
+}
+
+#[cfg(test)]
+fn provision(
+    home: &Path,
+    controller: &Path,
+    addr: SocketAddr,
+    revision: u64,
+    enabled: bool,
+) -> Result<()> {
+    let clock = now()?;
+    let grant = json!({"device":hash(&fs::read(home.join("public.der"))?),"department":"dev","local":"10.243.179.2","remote":"10.243.179.1","endpoint":addr,"peer_sha256":hash(&fs::read(home.join("peer.der"))?),"tcp":[443],"udp":[4044]});
+    let desired = json!({"revision":revision,"issued_at":clock,"expires_at":clock+300,"organization":"org","attempt_limit":3,"reason":"test","grants":if enabled{vec![grant]}else{vec![]}});
+    let plan = policy::execute(
+        controller,
+        json!({"op":"plan","desired":desired})
+            .to_string()
+            .as_bytes(),
+        clock,
+    )?;
+    let mut applied = policy::execute(
+        controller,
+        plan["_links"]["next"].to_string().as_bytes(),
+        clock,
+    )?;
+    let write = |name: &str, b: &[u8]| -> Result<()> {
+        let mut f = NamedTempFile::new_in(home)?;
+        f.write_all(b)?;
+        f.persist(home.join(name))?;
+        Ok(())
+    };
+    if revision == 1 {
+        applied["anchor"]["department"] = json!("dev");
+        write("trust.json", applied["anchor"].to_string().as_bytes())?;
+    }
+    write("policy.lines", &fs::read(controller.join("policy.lines"))?)
+}
+
+#[test]
+fn managed_profile() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let home = d.path().join("client");
+    let peer = d.path().join("server");
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    identity(&home)?;
+    identity(&peer)?;
+    fs::copy(peer.join("public.der"), home.join("peer.der"))?;
+    let uid = fs::metadata(&home)?.uid();
+    let addr = "192.0.2.1:443".parse()?;
+    provision(&home, dir.path(), addr, 1, true)?;
+    let read = || load(&home, uid, now().unwrap(), true);
+    let grant = read()?;
+    let t = home.join("trust.json");
+    let anchor = fs::read(&t)?;
+    for (k, v) in [("department", "other"), ("organization", "other")] {
+        let mut input: Value = serde_json::from_slice(&anchor)?;
+        input[k] = json!(v);
+        fs::write(&t, input.to_string())?;
+        assert!(load(&home, uid, now()?, false).is_err());
+    }
+    fs::write(&t, anchor)?;
+
+    assert!(load(&home, uid, grant.expires, false).is_err());
+    assert!(load(&home, uid.wrapping_add(1), now()?, false).is_err());
+    read()?;
+    read()?;
+    assert!(read().is_err());
+    let file = home.join("policy.lines");
+    let prior = fs::read(&file)?;
+    provision(&home, dir.path(), addr, 2, false)?;
+    assert!(read().is_err());
+    let revoked = fs::read(&file)?;
+    fs::write(&file, prior)?;
+    assert!(read().is_err());
+    fs::write(&file, revoked)?;
+    provision(&home, dir.path(), addr, 3, true)?;
+    read()?;
+    fs::remove_file(home.join("peer.der"))?;
+    std::os::unix::fs::symlink(peer.join("public.der"), home.join("peer.der"))?;
+    assert!(read().is_err());
+    Ok(())
 }

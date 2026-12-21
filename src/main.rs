@@ -1,5 +1,8 @@
+#[cfg(any(test, target_os = "macos"))]
+mod flows;
 #[cfg(target_os = "macos")]
 mod macos;
+mod policy;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -57,7 +60,24 @@ fn lease(value: &Value, peer: &str, now: u64) -> Result<Duration> {
 async fn run() -> Result<Value> {
     let args: Vec<_> = env::args().skip(1).collect();
     let v: Vec<_> = args.iter().map(String::as_str).collect();
+    if cfg!(feature = "managed") {
+        match v.as_slice() {
+            [] => {
+                return Ok(
+                    json!({"managed":true,"_links":{"observe":{"argv":["wtn-vpn","mac","status"]}}}),
+                );
+            }
+            ["graph", "mac_status" | "mac_tray"] | ["mac", "daemon" | "status" | "check"] => {}
+            _ => anyhow::bail!("managed endpoint: policy required"),
+        }
+    }
     match v.as_slice() {
+        ["control"] => Ok(policy::discover()),
+        ["control", dir] => policy::execute(
+            Path::new(dir),
+            std::io::stdin().lock(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        ),
         #[cfg(target_os = "macos")]
         ["mac", action] => macos::command(action).await,
         [] | ["graph"] => graph(None),

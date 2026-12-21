@@ -10,6 +10,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+lines = { git = "https://github.com/kimjooyoon/lines" }
+schemars = "1"
 anyhow = "1"
 sha2 = "0.10"
 quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs","runtime-tokio"] }
@@ -29,3 +31,6 @@ overflow-checks=true
 
 [profile.dev]
 debug=0
+
+[features]
+managed=[]
