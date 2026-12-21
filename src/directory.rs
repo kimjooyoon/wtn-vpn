@@ -141,19 +141,40 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
             meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
             "private MDM state required"
         );
+        let path = folder.join("mdm.db");
+        let meta = fs::symlink_metadata(&path)?;
+        ensure!(
+            meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+            "private MDM database required"
+        );
+        let mut db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let tx = db.transaction()?;
+        let (org, dept): (String, String) =
+            tx.query_row("SELECT org,dept FROM scope WHERE id=1", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        ensure!(org == dir.organization, "MDM organization mismatch");
         let mut seen = std::collections::BTreeSet::new();
         for g in &p.grants {
             let b = dir.devices.get(&g.device).context("unbound VPN identity")?;
             ensure!(
                 b.department == g.department
+                    && dept == g.department
                     && !b.user_id.is_empty()
                     && b.device_id.len() == 64
                     && b.device_id.bytes().all(|c| c.is_ascii_hexdigit())
                     && seen.insert(&b.device_id),
                 "MDM binding mismatch"
             );
-            let d: Value =
-                serde_json::from_str(&private(&folder.join(&b.device_id), 16 * 1024 * 1024)?)?;
+            let body: Vec<u8> = tx.query_row(
+                "SELECT body FROM devices WHERE pin=? AND length(body)<=16777216",
+                [&b.device_id],
+                |row| row.get(0),
+            )?;
+            let d: Value = serde_json::from_slice(&body)?;
             ensure!(
                 d["phase"] == "active"
                     && ["expires", "posture_until"]
