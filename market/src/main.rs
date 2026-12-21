@@ -1,3 +1,4 @@
+mod points;
 use access_escrow::{Access, Action, Plan};
 use async_graphql::{
     EmptyMutation, EmptySubscription, Json, Object, Result as Field, Schema, SimpleObject,
@@ -21,6 +22,9 @@ struct Task {
 struct Quote {
     denom: String,
     gross: String,
+    periods: u16,
+    full_term_executions: u16,
+    separate_executions: u16,
     provider_net: String,
     fee: String,
     access_seconds: String,
@@ -33,6 +37,12 @@ struct Root {
     input: Value,
 }
 impl Root {
+    fn periods(&self) -> Field<u16> {
+        Ok(match self.input.get("periods") {
+            None => 1,
+            Some(value) => serde_json::from_value(value.clone())?,
+        })
+    }
     fn plan(&self) -> Field<Plan> {
         Ok(serde_json::from_value(self.input["plan"].clone())?)
     }
@@ -47,6 +57,15 @@ impl Root {
 
 #[Object]
 impl Root {
+    async fn allocation(&self) -> Field<Json<Value>> {
+        Ok(Json(points::allocation(&self.input["genesis"])?))
+    }
+    async fn route(&self) -> Field<Json<Value>> {
+        Ok(Json(points::route(
+            &self.input["policy"],
+            &self.input["quotes"],
+        )?))
+    }
     async fn tasks(&self, id: Option<String>) -> Vec<Task> {
         self.graph["nodes"]
             .as_array()
@@ -68,17 +87,34 @@ impl Root {
     }
     async fn quote(&self) -> Field<Quote> {
         let p = self.plan()?;
-        let (net, fee) = p.split().map_err(|e| e.to_string())?;
+        let periods = self.periods()?;
+        let (gross, net, fee, duration) = p.terms(periods).map_err(|e| e.to_string())?;
         Ok(Quote {
             denom: p.price.denom,
-            gross: p.price.amount.to_string(),
+            gross: gross.amount.to_string(),
+            periods,
+            full_term_executions: if periods == 1 { 2 } else { 3 },
+            separate_executions: periods * 2,
             provider_net: net.amount.to_string(),
             fee: fee.amount.to_string(),
-            access_seconds: p.access_seconds.to_string(),
+            access_seconds: duration.to_string(),
             hold_seconds: p.hold_seconds.to_string(),
             provider: p.provider,
             treasury: p.treasury,
         })
+    }
+    async fn settle(&self) -> Field<Json<Value>> {
+        let view = self.access()?;
+        if view.pass.periods.is_none() || !matches!(view.state.as_str(), "active" | "settleable") {
+            return Err("no active or expired series".into());
+        }
+        let action = Action::Settle {
+            buyer: view.buyer.clone(),
+            order: view.pass.order,
+        };
+        Ok(Json(
+            json!({"state":view.state,"as_of":view.as_of,"signer":view.buyer,"execute":action,"funds":[],"authorization":"agent_policy","broadcast":false}),
+        ))
     }
     async fn next(&self) -> Field<Json<Value>> {
         let view = self.access()?;
@@ -100,29 +136,53 @@ impl Root {
                 if view.buyer == plan.provider || view.buyer == plan.treasury {
                     return Err("self purchase".into());
                 }
-                plan.split().map_err(|e| e.to_string())?;
-                funds = json!([plan.price]);
-                Action::Fund {
-                    order: order.checked_add(1).ok_or("order overflow")?,
-                    peer: peer.into(),
+                let periods = self.periods()?;
+                let (gross, _, _, _) = plan.terms(periods).map_err(|e| e.to_string())?;
+                funds = json!([gross]);
+                let order = order.checked_add(1).ok_or("order overflow")?;
+                if periods == 1 {
+                    Action::Fund {
+                        order,
+                        peer: peer.into(),
+                    }
+                } else {
+                    Action::FundSeries {
+                        order,
+                        peer: peer.into(),
+                        periods,
+                    }
                 }
             }
             "funded" => {
                 if self.input["peer"] != pass.peer {
                     return Err("pinned peer mismatch".into());
                 }
-                Action::Activate { order }
+                let requested = self.periods()?;
+                match pass.periods {
+                    Some(periods) if periods == requested && periods >= 2 => {
+                        Action::ActivateSeries { order, periods }
+                    }
+                    None if requested == 1 => Action::Activate { order },
+                    _ => return Err("period mismatch".into()),
+                }
             }
+            "settleable" => Action::Settle {
+                buyer: view.buyer.clone(),
+                order,
+            },
             "refundable" => Action::Refund { order },
             "active" => {
-                return Ok(Json(
-                    json!({"state":state,"peer":pass.peer,"until":pass.active_until,"_links":{"access":{"argv":["wtn-vpn","graph","access"]}}}),
-                ));
+                let mut result = json!({"state":state,"peer":pass.peer,"until":pass.active_until,"_links":{"access":{"argv":["wtn-vpn","graph","access"]}}});
+                if let Some(n) = pass.periods {
+                    result["periods"] = n.into();
+                    result["_links"]["close"] = json!({"query":"{settle}","charges":"started periods","refund":"unstarted periods"});
+                }
+                return Ok(Json(result));
             }
             _ => return Err("unknown state".into()),
         };
         Ok(Json(
-            json!({"state":state,"as_of":view.as_of,"signer":view.buyer,"execute":action,"funds":funds,"requires_review":true,"broadcast":false}),
+            json!({"state":state,"as_of":view.as_of,"signer":view.buyer,"execute":action,"funds":funds,"authorization":"agent_policy","broadcast":false}),
         ))
     }
 }
@@ -176,4 +236,39 @@ fn query_and_action_share_contract_types() {
             .errors
             .is_empty()
     );
+}
+
+#[test]
+fn series_requires_matching_intent_and_explicit_close() {
+    let mut input = json!({"plan":{"price":{"denom":"utest","amount":"1001"},"fee_bps":500,"provider":"v","treasury":"t","hold_seconds":60,"access_seconds":3600},
+        "periods":150,"peer":"aa".repeat(32),"access":{"buyer":"b","state":"idle","as_of":1,"pass":{"order":0,"peer":"","held_until":0,"active_until":0}}});
+    let run = |v: &Value, q: &str| {
+        futures_lite::future::block_on(schema(v.clone()).execute(q.to_string()))
+    };
+    let data=run(&input,"{quote{gross fee providerNet accessSeconds periods separateExecutions fullTermExecutions} next}").data.into_json().unwrap();
+    assert_eq!(
+        data["quote"],
+        json!({"gross":"150150","fee":"7500","providerNet":"142650","accessSeconds":"540000","periods":150,"separateExecutions":300,"fullTermExecutions":3})
+    );
+    assert_eq!(data["next"]["execute"]["fund_series"]["periods"], 150);
+    assert_eq!(data["next"]["funds"][0]["amount"], "150150");
+    input["access"]["pass"] =
+        json!({"peer":input["peer"],"order":1,"held_until":61,"active_until":0,"periods":150});
+    input["access"]["state"] = "funded".into();
+    assert_eq!(
+        run(&input, "{next}").data.into_json().unwrap()["next"]["execute"],
+        json!({"activate_series":{"periods":150,"order":1}})
+    );
+    input["periods"] = 149.into();
+    assert!(!run(&input, "{next}").errors.is_empty());
+    input["access"]["pass"]["held_until"] = 0.into();
+    input["access"]["pass"]["active_until"] = 3601.into();
+    input["access"]["state"] = "active".into();
+    let data = run(&input, "{next settle}").data.into_json().unwrap();
+    assert!(data["next"].get("execute").is_none());
+    assert_eq!(
+        data["settle"]["execute"],
+        json!({"settle":{"buyer":"b","order":1}})
+    );
+    assert_eq!(data["settle"]["broadcast"], false);
 }

@@ -19,9 +19,29 @@ pub struct Plan {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    Fund { order: u64, peer: String },
-    Activate { order: u64 },
-    Refund { order: u64 },
+    Fund {
+        order: u64,
+        peer: String,
+    },
+    FundSeries {
+        order: u64,
+        peer: String,
+        periods: u16,
+    },
+    Activate {
+        order: u64,
+    },
+    ActivateSeries {
+        order: u64,
+        periods: u16,
+    },
+    Settle {
+        buyer: String,
+        order: u64,
+    },
+    Refund {
+        order: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +57,8 @@ pub struct Pass {
     pub peer: String,
     pub held_until: u64,
     pub active_until: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<u16>,
 }
 
 impl Pass {
@@ -49,6 +71,8 @@ impl Pass {
             }
         } else if now < self.active_until {
             "active"
+        } else if self.periods.is_some() {
+            "settleable"
         } else {
             "idle"
         }
@@ -56,6 +80,22 @@ impl Pass {
 }
 
 impl Plan {
+    pub fn terms(&self, periods: u16) -> StdResult<(Coin, Coin, Coin, u64)> {
+        ensure!(
+            (1..=365).contains(&periods)
+                && (60..=31536000).contains(&self.access_seconds)
+                && self.access_seconds * u64::from(periods) <= 31536000,
+            StdError::msg("invalid periods")
+        );
+        let (net, fee) = self.split()?;
+        Ok((
+            scaled(self.price.clone(), periods)?,
+            scaled(net, periods)?,
+            scaled(fee, periods)?,
+            self.access_seconds * u64::from(periods),
+        ))
+    }
+
     pub fn split(&self) -> StdResult<(Coin, Coin)> {
         ensure!(
             self.fee_bps <= 1000 && !self.price.amount.is_zero(),
@@ -70,6 +110,27 @@ impl Plan {
         Ok((net, fee))
     }
 }
+fn scaled(mut coin: Coin, n: u16) -> StdResult<Coin> {
+    coin.amount = coin.amount.checked_mul(u128::from(n).into())?;
+    Ok(coin)
+}
+
+fn send(res: Response, to_address: String, coin: Coin) -> Response {
+    if coin.amount.is_zero() {
+        res
+    } else {
+        res.add_message(BankMsg::Send {
+            to_address,
+            amount: vec![coin],
+        })
+    }
+}
+
+fn started(end: u64, now: u64, seconds: u64, periods: u16) -> u16 {
+    periods
+        - ((end.saturating_sub(now).saturating_sub(1) / seconds).min(u64::from(periods - 1)) as u16)
+}
+
 const PLAN: Item<Plan> = Item::new("plan");
 const PASSES: Map<&Addr, Pass> = Map::new("passes");
 
@@ -105,11 +166,22 @@ pub fn instantiate(deps: DepsMut, env: Env, info: MessageInfo, msg: Plan) -> Std
 pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: Action) -> StdResult<Response> {
     let plan = PLAN.load(deps.storage)?;
     let now = env.block.time.seconds();
-    let buyer = &info.sender;
+    let buyer = match &msg {
+        Action::Settle { buyer, .. } => deps.api.addr_validate(buyer)?,
+        _ => info.sender.clone(),
+    };
+    let buyer = &buyer;
+    let series = match &msg {
+        Action::FundSeries { periods, .. } | Action::ActivateSeries { periods, .. } => {
+            ensure!(*periods >= 2, StdError::msg("expected multiple periods"));
+            Some(*periods)
+        }
+        _ => None,
+    };
     let mut pass = PASSES.may_load(deps.storage, buyer)?.unwrap_or_default();
     let mut res = Response::new();
     match msg {
-        Action::Fund { order, peer } => {
+        Action::Fund { order, peer } | Action::FundSeries { order, peer, .. } => {
             ensure!(
                 pass.state(now) == "idle" && pass.order.checked_add(1) == Some(order),
                 StdError::msg("order unavailable")
@@ -119,7 +191,7 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: Action) -> StdRe
                 StdError::msg("self purchase")
             );
             ensure!(
-                info.funds.as_slice() == std::slice::from_ref(&plan.price),
+                info.funds.as_slice() == std::slice::from_ref(&plan.terms(series.unwrap_or(1))?.0),
                 StdError::msg("exact price required")
             );
             ensure!(
@@ -136,26 +208,46 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: Action) -> StdRe
                     .checked_add(plan.hold_seconds)
                     .ok_or_else(|| StdError::msg("time overflow"))?,
                 active_until: 0,
+                periods: series,
             };
         }
-        Action::Activate { order } => {
+        Action::Activate { order } | Action::ActivateSeries { order, .. } => {
+            ensure!(series == pass.periods, StdError::msg("period mismatch"));
             ensure!(
                 info.funds.is_empty() && pass.order == order && pass.state(now) == "funded",
                 StdError::msg("not activatable")
             );
             pass.held_until = 0;
+            let (_, net, fee, duration) = plan.terms(series.unwrap_or(1))?;
             pass.active_until = now
-                .checked_add(plan.access_seconds)
+                .checked_add(duration)
                 .ok_or_else(|| StdError::msg("time overflow"))?;
-            let (net, fee) = plan.split()?;
-            for (to_address, amount) in [(plan.provider, net), (plan.treasury, fee)] {
-                if !amount.amount.is_zero() {
-                    res = res.add_message(BankMsg::Send {
-                        to_address,
-                        amount: vec![amount],
-                    });
-                }
+            if series.is_none() {
+                res = send(send(res, plan.provider, net), plan.treasury, fee);
             }
+        }
+        Action::Settle { order, .. } => {
+            let periods = pass.periods.ok_or_else(|| StdError::msg("no series"))?;
+            ensure!(
+                info.funds.is_empty()
+                    && pass.order == order
+                    && pass.held_until == 0
+                    && (now >= pass.active_until || info.sender == *buyer),
+                StdError::msg("not closable")
+            );
+            let used = started(pass.active_until, now, plan.access_seconds, periods);
+            let left = periods - used;
+            let (_, net, fee, _) = plan.terms(used)?;
+            let refund = scaled(plan.price, left)?;
+            pass.active_until -= u64::from(left) * plan.access_seconds;
+            pass.periods = None;
+            res = send(
+                send(send(res, plan.provider, net), plan.treasury, fee),
+                buyer.to_string(),
+                refund,
+            )
+            .add_attribute("charged_periods", used.to_string())
+            .add_attribute("refunded_periods", left.to_string());
         }
         Action::Refund { order } => {
             ensure!(
@@ -164,10 +256,11 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: Action) -> StdRe
             );
             pass.held_until = 0;
             pass.peer.clear();
-            res = res.add_message(BankMsg::Send {
-                to_address: buyer.to_string(),
-                amount: vec![plan.price],
-            });
+            res = send(
+                res,
+                buyer.to_string(),
+                scaled(plan.price, pass.periods.take().unwrap_or(1))?,
+            );
         }
     }
     PASSES.save(deps.storage, buyer, &pass)?;
@@ -182,7 +275,15 @@ pub fn query(deps: Deps, env: Env, msg: Query) -> StdResult<Binary> {
         Query::Plan {} => to_json_binary(&PLAN.load(deps.storage)?),
         Query::Pass { buyer } => {
             let addr = deps.api.addr_validate(&buyer)?;
-            let pass = PASSES.may_load(deps.storage, &addr)?.unwrap_or_default();
+            let mut pass = PASSES.may_load(deps.storage, &addr)?.unwrap_or_default();
+            let now = env.block.time.seconds();
+            if let Some(periods) = pass.periods {
+                if pass.state(now) == "active" {
+                    let seconds = PLAN.load(deps.storage)?.access_seconds;
+                    let used = started(pass.active_until, now, seconds, periods);
+                    pass.active_until -= u64::from(periods - used) * seconds;
+                }
+            }
             to_json_binary(&Access {
                 state: pass.state(env.block.time.seconds()).into(),
                 pass,
