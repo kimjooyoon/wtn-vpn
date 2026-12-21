@@ -1,0 +1,129 @@
+[package]
+edition = "2021"
+rust-version = "1.85"
+name = "cosmwasm-crypto"
+version = "3.0.12"
+authors = ["Mauro Lacy <maurolacy@users.noreply.github.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Crypto bindings for CosmWasm contracts"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/CosmWasm/cosmwasm"
+
+[features]
+default = ["std"]
+std = []
+
+[lib]
+name = "cosmwasm_crypto"
+path = "src/lib.rs"
+bench = false
+
+[dependencies.ark-bls12-381]
+version = "0.6.0"
+
+[dependencies.ark-ec]
+version = "0.6.0"
+
+[dependencies.ark-ff]
+version = "0.6.0"
+features = [
+    "asm",
+]
+
+[dependencies.ark-serialize]
+version = "0.6.0"
+
+[dependencies.cosmwasm-core]
+version = "=3.0.12"
+
+[dependencies.curve25519-dalek]
+version = "5.1.0"
+
+[dependencies.digest]
+version = "0.10"
+
+[dependencies.ecdsa]
+version = "0.17.1"
+
+[dependencies.ed25519-zebra]
+version = "5.0.1"
+features=["alloc"]
+default-features = false
+
+[dependencies.k256]
+version = "0.14.0"
+features = ["ecdsa"]
+default-features = false
+
+[dependencies.num-bigint]
+version = "0.4.2"
+default-features = false
+
+[dependencies.num-traits]
+version = "0.2.18"
+
+[dependencies.p256]
+version = "0.14.0"
+features = ["ecdsa"]
+default-features = false
+
+[dependencies.rand_core]
+version = "0.6"
+
+[dependencies.rayon]
+version = "1.9.0"
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.thiserror]
+version = "1.0.26"
+
+[dev-dependencies.base64]
+version = "0.22.0"
+
+[dev-dependencies.base64-serde]
+version = "0.7.0"
+
+[dev-dependencies.hex]
+version = "0.4"
+features = ["serde"]
+
+[dev-dependencies.hex-literal]
+version = "0.4.1"
+
+[dev-dependencies.rand_core]
+version = "0.6"
+features = ["getrandom"]
+
+[dev-dependencies.serde]
+version = "1.0.103"
+features = [
+    "alloc",
+    "derive",
+]
+default-features = false
+
+[dev-dependencies.serde_json]
+version = "1.0.140"
+
+[dev-dependencies.sha2]
+version = "0.10"
+
+[dependencies.rand10]
+package="rand_core"
+version="0.10"
+
+[dev-dependencies.rand]
+version="0.10"
+
+[package.metadata.upstream]
+revision="b73d4171cd20a953b21592e08c66a7d22af4e3be"
+sha256="98e230a228d1e2f5fba926a1981b53b3ccbbcc61dec90557b9f2ea2c11977a03"
+changes=["RustCrypto dependency and API upgrades","rand_core compatibility","arkworks 0.6"]

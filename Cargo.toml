@@ -1,5 +1,5 @@
 [workspace]
-members = ["contract","market","tools"]
+members = ["contract","market","tools","vendor/cosmwasm-crypto"]
 default-members = ["."]
 resolver = "2"
 
@@ -35,3 +35,6 @@ debug=0
 
 [features]
 managed=[]
+
+[patch.crates-io]
+cosmwasm-crypto = { path = "vendor/cosmwasm-crypto" }

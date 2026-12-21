@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - run: rustup update stable --no-self-update && rustup default stable
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo fmt --all --check
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - run: rustup update stable --no-self-update && rustup default stable
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo install cosmwasm-check --locked --version 3.0.12 --debug
@@ -57,7 +57,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo test --locked -p wtn-vpn
       - run: cargo mac
