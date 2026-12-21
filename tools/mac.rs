@@ -36,7 +36,8 @@ fn main() {
         &[
             "build",
             "--locked",
-            "--release",
+            "--profile",
+            "managed",
             "--features",
             "managed",
             "-p",
@@ -48,7 +49,14 @@ fn main() {
     let lib = stage.join("Library");
     let bin = lib.join("WTNVPN/bin");
     fs::create_dir_all(&bin).unwrap();
-    fs::copy("target/release/wtn-vpn", bin.join("wtn-vpn")).unwrap();
+    let daemon = bin.join("wtn-vpn");
+    fs::copy("target/managed/wtn-vpn", &daemon).unwrap();
+    let probe = Command::new(&daemon).arg("control").output().unwrap();
+    assert!(
+        !probe.status.success()
+            && String::from_utf8_lossy(&probe.stderr).contains("managed endpoint: policy required"),
+        "package requires a managed daemon"
+    );
     let tray = bin.join("WTNTray");
     let tray = tray.to_str().unwrap();
     run(

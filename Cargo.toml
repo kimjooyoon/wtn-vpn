@@ -30,6 +30,9 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 strip=true
 overflow-checks=true
 
+[profile.managed]
+inherits = "release"
+
 [profile.dev]
 debug=0
 
