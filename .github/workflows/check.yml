@@ -43,5 +43,13 @@ jobs:
           sudo ip netns exec a ping -c 2 -W 2 10.44.0.2
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
-      - run: cargo build --release --locked --target wasm32-unknown-unknown -p access-escrow
       - run: cargo market schema
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo install cosmwasm-check --locked --version 3.0.12 --debug
+      - run: cargo escrow

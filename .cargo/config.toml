@@ -1,4 +1,5 @@
 [alias]
-formal = "run --quiet --release --package tools --"
+formal = "run --quiet --release --package tools --bin formal --"
 vpn = "run --quiet --package wtn-vpn --"
 market = "run --quiet --package access-market --"
+escrow = "run --quiet --package tools --bin package-escrow --"

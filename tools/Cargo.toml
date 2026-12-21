@@ -10,3 +10,7 @@ path = "formal.rs"
 
 [dependencies]
 formal = { git = "https://github.com/kimjooyoon/formal" }
+
+[[bin]]
+name="package-escrow"
+path="escrow.rs"
