@@ -195,6 +195,9 @@ fn schema(input: Value) -> Schema<Root, EmptyMutation, EmptySubscription> {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
+        Some("route") => {
+            points::exchange(io::stdin().lock(), io::stdout().lock()).map_err(|e| e.message)?
+        }
         Some("schema") => print!("{}", schema(Value::Null).sdl()),
         Some("query") => {
             let mut data = Vec::new();
@@ -212,7 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => println!(
             "{}",
-            json!({"_links":{"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
+            json!({"_links":{"route":{"argv":["access-market","route"],"stdin":["policy","quotes.jsonrpc"],"stdout":["quotes._links.next","buy|hold"]},"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
         ),
     }
     Ok(())

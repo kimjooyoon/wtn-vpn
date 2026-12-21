@@ -85,7 +85,49 @@ fn verified(
         .then_some(())
 }
 
+fn rows(quotes: &Value) -> Result<&[Value]> {
+    if let Some(items) = quotes.as_array() {
+        return if items.len() <= 256 {
+            Ok(items)
+        } else {
+            Err("expected up to 256 WTN quotes".into())
+        };
+    }
+    if quotes.get("error").is_some() || quotes.get("isError").is_some_and(|v| v != false) {
+        return Err("failed WTN result".into());
+    }
+    let page = quotes.get("structuredContent").unwrap_or(quotes);
+    let items = page["items"]
+        .as_array()
+        .filter(|a| (1..=64).contains(&a.len()))
+        .ok_or("expected WTN quote page")?;
+    if let Some(positions) = page.get("positions") {
+        let indices = positions
+            .as_array()
+            .filter(|a| a.len() <= 64)
+            .ok_or("invalid quote positions")?;
+        let mut seen = 0;
+        for index in indices {
+            let i = index
+                .as_u64()
+                .filter(|&i| i <= seen)
+                .ok_or("invalid quote order")?;
+            if i == seen {
+                seen += 1;
+            }
+        }
+        if seen != items.len() as u64 {
+            return Err("incomplete quote positions".into());
+        }
+    }
+    Ok(items)
+}
+
 pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
+    decide(policy, Some(rows(quotes)?))
+}
+
+fn decide(policy: &Value, quotes: Option<&[Value]>) -> Result<Value> {
     let agent = account(&policy["agent"])?;
     let budget = policy["budget"].as_u64().ok_or("point budget required")?;
     let reserve = policy["reserve"].as_u64().ok_or("reserve required")?;
@@ -99,13 +141,17 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
     let needs = policy["values"]
         .as_object()
         .ok_or("agent values required")?;
-    let mut best = None;
-    let mut best_surplus = 0;
-    for q in quotes
-        .as_array()
-        .filter(|a| a.len() <= 256)
-        .ok_or("expected up to 256 WTN quotes")?
-    {
+    let Some(quotes) = quotes else {
+        if !(1..=64).contains(&needs.len())
+            || !needs.iter().all(|(id, v)| identifier(id) && v.is_u64())
+        {
+            return Err("expected 1-64 valued WTN needs".into());
+        }
+        return Ok(json!({"decision":"quote","agent":agent,"unit":"WTN",
+            "_links":{"next":{"method":"tools/call","params":{"name":"quotes","arguments":{"needs":needs.keys().collect::<Vec<_>>(),"compact":true},"_meta":{"io.github.kimjooyoon/structuredOnly":true}}}}}));
+    };
+    let mut candidates = Vec::new();
+    for q in quotes {
         let (Some(need), Some(hash), Some(cost), Some(stake), Some(balance)) = (
             q["need"].as_str(),
             q["quote_id"].as_str(),
@@ -122,6 +168,7 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
             continue;
         };
         if !identifier(need)
+            || q.get("error").is_some()
             || q["payer"] != agent
             || hash.len() != 64
             || q.get("refused") != Some(&Value::Null)
@@ -135,13 +182,16 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
         {
             continue;
         }
-        let surplus = value - cost;
-        if surplus > best_surplus && verified(q, agent, sellers, need, cost, stake).is_some() {
-            best_surplus = surplus;
-            best = Some((need, cost, stake, hash));
-        }
+        candidates.push((value - cost, need, cost, stake, hash, q));
     }
-    let Some((need, cost, stake, hash)) = best else {
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let Some((best_surplus, need, cost, stake, hash, _)) =
+        candidates
+            .into_iter()
+            .find(|&(_, need, cost, stake, _, q)| {
+                verified(q, agent, sellers, need, cost, stake).is_some()
+            })
+    else {
         return Ok(json!({"decision":"hold","agent":agent,"unit":"WTN"}));
     };
     let guard = json!({"reserve":reserve,"cost":cost,"stake":stake,"sellers":sellers});
@@ -149,6 +199,69 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
         json!({"decision":"buy","agent":agent,"need":need,"unit":"WTN","cost":cost,"stake":stake,"estimated_surplus":best_surplus,
         "_links":{"next":{"method":"tools/call","params":{"name":"buy","arguments":{"need":need,"quote_id":hash,"guard":guard}}}}}),
     )
+}
+
+pub fn exchange(mut input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<()> {
+    use std::io::Read;
+    struct Line<'a, B>(&'a mut B, bool);
+    impl<B: std::io::BufRead> Read for Line<'_, B> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.1 || buf.is_empty() {
+                return Ok(0);
+            }
+            let Some(&byte) = self.0.fill_buf()?.first() else {
+                return Ok(0);
+            };
+            self.0.consume(1);
+            self.1 = byte == b'\n';
+            buf[0] = byte;
+            Ok(1)
+        }
+    }
+    let mut read = |limit: u64| -> Result<Option<Value>> {
+        if input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let mut reader = Line(&mut input, false).take(limit + 1);
+        let frame = serde_json::from_reader(&mut reader)?;
+        if reader.limit() == 0 {
+            return Err("WTN frame limit exceeded".into());
+        }
+        Ok(Some(frame))
+    };
+    let policy = read(65536)?.ok_or("missing policy")?;
+    let request = decide(&policy, None)?;
+    writeln!(output, "{request}")?;
+    output.flush()?;
+    let Some(reply) = read(1024 * 1024 + 65536)? else {
+        return Ok(());
+    };
+    if reply.get("error").is_some()
+        || reply["jsonrpc"] != "2.0"
+        || !(reply["id"].is_string() || reply["id"].is_number())
+    {
+        return Err("expected successful MCP response".into());
+    }
+    let result = &reply["result"];
+    let page = &result["structuredContent"];
+    let items = rows(result)?;
+    let ids = request["_links"]["next"]["params"]["arguments"]["needs"]
+        .as_array()
+        .unwrap();
+    if items.len() != ids.len()
+        || page["positions"].as_array().map(Vec::len) != Some(ids.len())
+        || items.iter().zip(ids).any(|(item, id)| {
+            if item.get("error").is_some() {
+                item["id"] != *id || item.get("need").is_some()
+            } else {
+                item["need"] != *id
+            }
+        })
+    {
+        return Err("quote page does not match requested needs".into());
+    }
+    writeln!(output, "{}", decide(&policy, Some(items))?)?;
+    Ok(())
 }
 
 #[test]
@@ -224,4 +337,85 @@ fn agent_budget_and_allocation_are_bounded() {
             "hold"
         );
     }
+}
+
+#[test]
+fn compact_route_preserves_ties_and_skips_invalid_high_bids() {
+    let mut policy = json!({"agent":"a","sellers":["b"],"values":{"n":40,"k":40},"budget":20,"reserve":10,"max_stake":10});
+    let quote = |id: &str| {
+        let line = format!("offer {id}.x a 10 b");
+        let hash = format!("{:x}", Sha256::digest(format!("wtn quote v2\n0\n{line}")));
+        json!({"need":id,"payer":"a","shortfall":0,"warnings":[],"refused":null,"balance":30,"cost":10,"stake":10,"offers":[line],"spend":{"free":0,"earned":10},"quote_id":hash})
+    };
+    let mut page = json!({"items":[quote("n"),quote("k")],"positions":[0,0,1,0,1]});
+    let first = route(&policy, &page).unwrap();
+    assert_eq!(first["need"], "n");
+    assert_eq!(first, route(&policy, &page["items"]).unwrap());
+    assert_eq!(
+        first,
+        route(&policy, &json!({"structuredContent":page})).unwrap()
+    );
+    policy["values"]["k"] = 50.into();
+    assert_eq!(route(&policy, &page).unwrap()["need"], "k");
+    page["items"][1]["quote_id"] = "a".repeat(64).into();
+    assert_eq!(route(&policy, &page).unwrap(), first);
+    page["items"][0]["error"] = "retracted".into();
+    assert_eq!(route(&policy, &page).unwrap()["decision"], "hold");
+    for bad in [
+        json!([1, 0]),
+        json!([0, 2, 1]),
+        json!([0]),
+        json!([0, -1]),
+        json!([0, "1"]),
+        json!(vec![0; 65]),
+        Value::Null,
+    ] {
+        page["positions"] = bad;
+        assert!(route(&policy, &page).is_err());
+    }
+}
+
+#[test]
+fn exchange_binds_order_and_rejects_oversized_or_failed_frames() {
+    let policy = json!({"agent":"a","sellers":["b"],"values":{"n":40},"budget":20,"reserve":10,"max_stake":10});
+    let mut reply = json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"items":[{"id":"n","error":"missing"}],"positions":[0]}}});
+    let run = |text: String| {
+        let mut out = Vec::new();
+        let result = exchange(text.as_bytes(), &mut out);
+        let lines = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .collect::<Vec<_>>();
+        if result.is_err() {
+            assert!(lines.len() <= 1);
+        }
+        result.map(|_| lines)
+    };
+    let frames = run(format!("{policy}\n{reply}\n")).unwrap();
+    assert_eq!(
+        frames[0]["_links"]["next"]["params"]["arguments"],
+        json!({"compact":true,"needs":["n"]})
+    );
+    assert_eq!(frames[1]["decision"], "hold");
+    for (pointer, bad) in [
+        ("/result/structuredContent/items/0/id", json!("other")),
+        ("/result/structuredContent/positions", json!([0, 0])),
+        ("/jsonrpc", json!("1.0")),
+        ("/id", Value::Null),
+    ] {
+        let mut altered = reply.clone();
+        *altered.pointer_mut(pointer).unwrap() = bad;
+        assert!(run(format!("{policy}\n{altered}\n")).is_err());
+    }
+    let pad = |value: &Value, limit: usize| {
+        let raw = value.to_string();
+        format!("{raw}{}\n", " ".repeat(limit - 1 - raw.len()))
+    };
+    let exact = pad(&policy, 65536) + &pad(&reply, 1114112);
+    assert_eq!(run(exact.clone()).unwrap(), frames);
+    assert!(run(format!(" {exact}")).is_err());
+    assert!(run(exact.replacen('\n', "\n ", 1)).is_err());
+    reply["result"]["isError"] = true.into();
+    assert!(run(format!("{policy}\n{reply}\n")).is_err());
 }
