@@ -1,5 +1,6 @@
 use async_graphql::Result;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn account(value: &Value) -> Result<&str> {
     value
@@ -25,6 +26,65 @@ pub fn allocation(spec: &Value) -> Result<Value> {
     )
 }
 
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(['#', '"'])
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn verified(
+    q: &Value,
+    agent: &str,
+    sellers: &[Value],
+    need: &str,
+    cost: u64,
+    stake: u64,
+) -> Option<()> {
+    let free = q["spend"]["free"].as_u64()?;
+    if free.checked_add(q["spend"]["earned"].as_u64()?)? != cost {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update(format!("wtn quote v2\n{free}"));
+    let (mut total, mut bond) = (0u64, 0u64);
+    let proof = |word: &str| word.starts_with("check-") || word.starts_with("sha256-");
+    for line in q["offers"].as_array()? {
+        let line = line.as_str()?;
+        if line.contains(['\n', '\r']) {
+            return None;
+        }
+        digest.update(b"\n");
+        digest.update(line);
+        if line.starts_with("# ") {
+            continue;
+        }
+        let mut words = line.split(' ');
+        if words.next()? != "offer"
+            || words
+                .next()?
+                .strip_prefix(need)?
+                .strip_prefix('.')?
+                .is_empty()
+            || words.next()? != agent
+        {
+            return None;
+        }
+        let amount = words.next()?.parse::<u64>().ok()?;
+        let seller = words.next()?;
+        if amount == 0 || seller == agent || !sellers.iter().any(|s| s == seller) {
+            return None;
+        }
+        total = total.checked_add(amount)?;
+        match words.next() {
+            None if !proof(seller) => bond = bond.checked_add(amount)?,
+            Some(p) if proof(p) && words.next().is_none() => (),
+            _ => return None,
+        }
+    }
+    (total == cost && bond == stake && q["quote_id"] == format!("{:x}", digest.finalize()))
+        .then_some(())
+}
+
 pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
     let agent = account(&policy["agent"])?;
     let budget = policy["budget"].as_u64().ok_or("point budget required")?;
@@ -32,11 +92,15 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
     let stake_cap = policy["max_stake"].as_u64().ok_or("stake limit required")?;
     let sellers = policy["sellers"]
         .as_array()
+        .filter(|s| {
+            (1..=256).contains(&s.len()) && s.iter().all(|v| v.as_str().is_some_and(identifier))
+        })
         .ok_or("pinned sellers required")?;
     let needs = policy["values"]
         .as_object()
         .ok_or("agent values required")?;
     let mut best = None;
+    let mut best_surplus = 0;
     for q in quotes
         .as_array()
         .filter(|a| a.len() <= 256)
@@ -57,11 +121,9 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
         let Some(exposure) = cost.checked_add(stake) else {
             continue;
         };
-        if q["payer"] != agent
+        if !identifier(need)
+            || q["payer"] != agent
             || hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || q.get("refused") != Some(&Value::Null)
             || q["shortfall"] != 0
             || !q["warnings"].as_array().is_some_and(Vec::is_empty)
@@ -73,44 +135,20 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
         {
             continue;
         }
-        let mut sum = Some(0u64);
-        for line in q["offers"].as_array().ok_or("missing offers")? {
-            let mut words = line
-                .as_str()
-                .ok_or("invalid offer")?
-                .split_ascii_whitespace();
-            if words.next() != Some("offer") {
-                continue;
-            }
-            let (_, payer, amount, seller) =
-                (words.next(), words.next(), words.next(), words.next());
-            if payer != Some(agent)
-                || seller == Some(agent)
-                || !sellers
-                    .iter()
-                    .any(|s| s.as_str().is_some() && s.as_str() == seller)
-            {
-                sum = None;
-                break;
-            }
-            sum = sum.and_then(|n| n.checked_add(amount?.parse().ok()?));
-        }
-        if sum != Some(cost) {
-            continue;
-        }
         let surplus = value - cost;
-        if best.as_ref().is_none_or(|(prior, _)| surplus > *prior) {
-            best = Some((
-                surplus,
-                json!({"decision":"buy","agent":agent,"need":need,"unit":"WTN","cost":cost,"stake":stake,"estimated_surplus":surplus,
-                "_links":{"next":{"method":"tools/call","params":{"name":"buy","arguments":{"need":need,"quote_id":hash}}}}}),
-            ));
+        if surplus > best_surplus && verified(q, agent, sellers, need, cost, stake).is_some() {
+            best_surplus = surplus;
+            best = Some((need, cost, stake, hash));
         }
     }
-    Ok(best.map_or_else(
-        || json!({"decision":"hold","agent":agent,"unit":"WTN"}),
-        |(_, decision)| decision,
-    ))
+    let Some((need, cost, stake, hash)) = best else {
+        return Ok(json!({"decision":"hold","agent":agent,"unit":"WTN"}));
+    };
+    let guard = json!({"reserve":reserve,"cost":cost,"stake":stake,"sellers":sellers});
+    Ok(
+        json!({"decision":"buy","agent":agent,"need":need,"unit":"WTN","cost":cost,"stake":stake,"estimated_surplus":best_surplus,
+        "_links":{"next":{"method":"tools/call","params":{"name":"buy","arguments":{"need":need,"quote_id":hash,"guard":guard}}}}}),
+    )
 }
 
 #[test]
@@ -130,13 +168,48 @@ fn agent_budget_and_allocation_are_bounded() {
         assert!(allocation(&json!({"team":name,"pool":"pool","supply":total})).is_err());
     }
     let policy = json!({"agent":"a","sellers":["b"],"values":{"n":40,"k":41},"budget":20,"reserve":10,"max_stake":10});
-    let q = json!({"need":"n","payer":"a","shortfall":0,"warnings":[],"refused":null,"balance":30,"cost":10,"stake":10,"offers":["offer n.x a 10 b"],"quote_id":"a".repeat(64)});
+    let q = json!({"need":"n","payer":"a","shortfall":0,"warnings":[],"refused":null,"balance":30,"cost":10,"stake":10,"offers":["offer n.x a 10 b"],"spend":{"free":0,"earned":10},"quote_id":"9d19bf8480cdcb3d7424a99429f95f15d9a8e9688056749215c4bfe6c064a953"});
     let mut k = q.clone();
     k["need"] = "k".into();
     k["offers"] = json!(["offer k.x a 10 b"]);
-    assert_eq!(route(&policy, &json!([q, k])).unwrap()["need"], "k");
+    assert_eq!(route(&policy, &json!([k, q])).unwrap()["need"], "n");
+    k["quote_id"] = "d618058da57d7387c4fe89486c1f00bb6445f21b3ff5b25eda4d8a7007efe3fd".into();
+    let buy = route(&policy, &json!([q, k])).unwrap();
+    assert_eq!(buy["need"], "k");
+    assert_eq!(
+        buy["_links"]["next"]["params"]["arguments"]["guard"],
+        json!({"reserve":10,"stake":10,"cost":10,"sellers":["b"]})
+    );
+    k["offers"] = json!(["offer k.x a 6 b check-code", "offer k.y a 4 b"]);
+    k["quote_id"] = "99330e3dbe574f01c1c2847b5fc857c9d9196281e30337c0ce2fafda264a2aaa".into();
+    k["stake"] = json!(4);
+    assert_eq!(route(&policy, &json!([k])).unwrap()["stake"], 4);
+    for line in [
+        "offer n.x a 10 c",
+        "offer n.x a 10 a",
+        "offer k.x a 10 b",
+        "offer n.x a 10 b extra",
+        "offer n.x a 10 b check-code",
+        "offer n.x a 11 b",
+    ] {
+        let mut invalid = q.clone();
+        invalid["offers"] = json!([line]);
+        invalid["quote_id"] =
+            format!("{:x}", Sha256::digest(format!("wtn quote v2\n0\n{line}"))).into();
+        assert_eq!(
+            route(&policy, &json!([invalid])).unwrap()["decision"],
+            "hold"
+        );
+        assert_eq!(route(&policy, &json!([invalid, q])).unwrap()["need"], "n");
+    }
     for (key, bad) in [
         ("balance", json!(29)),
+        ("stake", json!(0)),
+        ("quote_id", json!("a".repeat(64))),
+        ("offers", json!([null])),
+        ("spend", json!({"free":1,"earned":9})),
+        ("spend", json!({"free":0,"earned":9})),
+        ("need", json!("k")),
         ("payer", json!("b")),
         ("stake", json!(11)),
         ("warnings", json!(["risk"])),

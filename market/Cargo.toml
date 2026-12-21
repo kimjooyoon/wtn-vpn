@@ -9,3 +9,4 @@ async-graphql={version="7",default-features=false}
 serde_json="1"
 futures-lite="2"
 access-escrow={path="../contract"}
+sha2="0.10"
