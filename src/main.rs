@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod macos;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -56,6 +58,8 @@ async fn run() -> Result<Value> {
     let args: Vec<_> = env::args().skip(1).collect();
     let v: Vec<_> = args.iter().map(String::as_str).collect();
     match v.as_slice() {
+        #[cfg(target_os = "macos")]
+        ["mac", action] => macos::command(action).await,
         [] | ["graph"] => graph(None),
         ["graph", id] => graph(Some(id)),
         ["identity", dir] => {

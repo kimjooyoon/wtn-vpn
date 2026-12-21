@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup update stable --no-self-update && rustup default stable
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo fmt --all --check
@@ -48,8 +48,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup update stable --no-self-update && rustup default stable
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo install cosmwasm-check --locked --version 3.0.12 --debug
       - run: cargo escrow
+  managed-mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --locked -p wtn-vpn
+      - run: cargo mac
+      - name: Private utun datagram and reconnect on ephemeral Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          testbin=$(cargo test --locked -p wtn-vpn --bin wtn-vpn --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+          sudo "$testbin" --ignored --exact macos::managed_utun
