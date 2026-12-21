@@ -1,0 +1,19 @@
+pub data Order : Type 0 where
+  idle : Order
+  funded : Order
+  active : Order
+  refunded : Order
+
+pub data Step : Order → Order → Type 0 where
+  fund : Step idle funded
+  activate : Step funded active
+  refund : Step funded refunded
+
+pub no_replay : {o : Order} → Step active o → ⊥
+no_replay s = elim s [ ]
+
+pub no_charge_after_refund : {o : Order} → Step refunded o → ⊥
+no_charge_after_refund s = elim s [ ]
+
+pub no_unfunded_pass : Step idle active → ⊥
+no_unfunded_pass s = elim s [ ]

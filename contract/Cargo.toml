@@ -1,0 +1,16 @@
+[package]
+name="access-escrow"
+version="0.1.0"
+edition="2021"
+publish=false
+
+[lib]
+crate-type=["cdylib","rlib"]
+
+[dependencies]
+cosmwasm-std="3"
+cw-storage-plus="3"
+serde={version="1",features=["derive"]}
+
+[dev-dependencies]
+cw-multi-test="3"

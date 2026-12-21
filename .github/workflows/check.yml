@@ -1,0 +1,47 @@
+name: engine
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo fmt --all --check
+      - run: cargo build --locked -p wtn-vpn
+      - name: Paired TUN interfaces over a private UDP link
+        shell: bash
+        run: |
+          set -euo pipefail
+          vpn="$PWD/target/debug/wtn-vpn"
+          dir="$(mktemp -d)"
+          "$vpn" identity "$dir/a"
+          "$vpn" identity "$dir/b"
+          sudo modprobe tun || test -c /dev/net/tun
+          sudo ip netns add a
+          sudo ip netns add b
+          sudo ip link add va type veth peer name vb
+          sudo ip link set va netns a
+          sudo ip link set vb netns b
+          sudo ip -n a addr add 192.0.2.1/30 dev va
+          sudo ip -n b addr add 192.0.2.2/30 dev vb
+          for ns in a b; do
+            sudo ip -n "$ns" link set lo up
+            sudo ip -n "$ns" link set "v$ns" up
+          done
+          sudo ip netns exec a timeout 30 "$vpn" listen "$dir/a" "$dir/b/public.der" 10.44.0.1 10.44.0.2 192.0.2.1:4044 &
+          sleep 1
+          sudo ip netns exec b timeout 30 "$vpn" connect "$dir/b" "$dir/a/public.der" 10.44.0.2 10.44.0.1 192.0.2.1:4044 &
+          sleep 2
+          sudo ip netns exec b ping -c 2 -W 2 -s 1072 10.44.0.1
+          sudo ip netns exec a ping -c 2 -W 2 10.44.0.2
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked --target wasm32-unknown-unknown -p access-escrow
+      - run: cargo market schema

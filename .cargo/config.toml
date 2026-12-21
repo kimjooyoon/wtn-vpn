@@ -1,0 +1,4 @@
+[alias]
+formal = "run --quiet --release --package tools --"
+vpn = "run --quiet --package wtn-vpn --"
+market = "run --quiet --package access-market --"
