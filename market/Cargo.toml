@@ -6,7 +6,8 @@ publish=false
 
 [dependencies]
 async-graphql={version="7",default-features=false}
-serde_json="1"
+serde_json={version="1",features=["raw_value"]}
+serde={version="1",features=["derive"]}
 futures-lite="2"
 access-escrow={path="../contract"}
 sha2="0.10"

@@ -1,5 +1,6 @@
 use async_graphql::Result;
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 fn account(value: &Value) -> Result<&str> {
@@ -32,8 +33,10 @@ fn identifier(s: &str) -> bool {
         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+type Candidate<'a> = (&'a Value, Option<&'a RawValue>);
+
 fn verified(
-    q: &Value,
+    (q, raw): Candidate<'_>,
     agent: &str,
     sellers: &[Value],
     need: &str,
@@ -48,7 +51,14 @@ fn verified(
     digest.update(format!("wtn quote v2\n{free}"));
     let (mut total, mut bond) = (0u64, 0u64);
     let proof = |word: &str| word.starts_with("check-") || word.starts_with("sha256-");
-    for line in q["offers"].as_array()? {
+    let decoded;
+    let offers = if let Some(raw) = raw {
+        decoded = serde_json::from_str::<Value>(raw.get()).ok()?;
+        &decoded
+    } else {
+        &q["offers"]
+    };
+    for line in offers.as_array()? {
         let line = line.as_str()?;
         if line.contains(['\n', '\r']) {
             return None;
@@ -124,10 +134,11 @@ fn rows(quotes: &Value) -> Result<&[Value]> {
 }
 
 pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
-    decide(policy, Some(rows(quotes)?))
+    let batch: Vec<_> = rows(quotes)?.iter().map(|q| (q, None)).collect();
+    decide(policy, Some(&batch))
 }
 
-fn decide(policy: &Value, quotes: Option<&[Value]>) -> Result<Value> {
+fn decide(policy: &Value, quotes: Option<&[Candidate<'_>]>) -> Result<Value> {
     let agent = account(&policy["agent"])?;
     let budget = policy["budget"].as_u64().ok_or("point budget required")?;
     let reserve = policy["reserve"].as_u64().ok_or("reserve required")?;
@@ -151,7 +162,7 @@ fn decide(policy: &Value, quotes: Option<&[Value]>) -> Result<Value> {
             "_links":{"next":{"method":"tools/call","params":{"name":"quotes","arguments":{"needs":needs.keys().collect::<Vec<_>>(),"compact":true},"_meta":{"io.github.kimjooyoon/structuredOnly":true}}}}}));
     };
     let mut candidates = Vec::new();
-    for q in quotes {
+    for &(q, raw) in quotes {
         let (Some(need), Some(hash), Some(cost), Some(stake), Some(balance)) = (
             q["need"].as_str(),
             q["quote_id"].as_str(),
@@ -182,7 +193,7 @@ fn decide(policy: &Value, quotes: Option<&[Value]>) -> Result<Value> {
         {
             continue;
         }
-        candidates.push((value - cost, need, cost, stake, hash, q));
+        candidates.push((value - cost, need, cost, stake, hash, (q, raw)));
     }
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
     let Some((best_surplus, need, cost, stake, hash, _)) =
@@ -201,66 +212,120 @@ fn decide(policy: &Value, quotes: Option<&[Value]>) -> Result<Value> {
     )
 }
 
-pub fn exchange(mut input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<()> {
-    use std::io::Read;
-    struct Line<'a, B>(&'a mut B, bool);
-    impl<B: std::io::BufRead> Read for Line<'_, B> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.1 || buf.is_empty() {
-                return Ok(0);
+fn reject_error<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Result<(), D::Error> {
+    Err(serde::de::Error::custom("failed WTN result"))
+}
+
+fn page_entries<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> std::result::Result<Vec<T>, D::Error> {
+    struct Entries<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Entries<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("at most 64 entries")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Vec<T>, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(item) = seq.next_element()? {
+                if entries.len() == 64 {
+                    return Err(serde::de::Error::invalid_length(65, &self));
+                }
+                entries.push(item);
             }
-            let Some(&byte) = self.0.fill_buf()?.first() else {
-                return Ok(0);
-            };
-            self.0.consume(1);
-            self.1 = byte == b'\n';
-            buf[0] = byte;
-            Ok(1)
+            Ok(entries)
         }
     }
-    let mut read = |limit: u64| -> Result<Option<Value>> {
-        if input.fill_buf()?.is_empty() {
-            return Ok(None);
-        }
-        let mut reader = Line(&mut input, false).take(limit + 1);
-        let frame = serde_json::from_reader(&mut reader)?;
-        if reader.limit() == 0 {
+    input.deserialize_seq(Entries(std::marker::PhantomData))
+}
+
+#[derive(Deserialize)]
+struct Reply<'a> {
+    jsonrpc: String,
+    id: Value,
+    #[serde(borrow)]
+    result: Call<'a>,
+    #[serde(default, rename = "error", deserialize_with = "reject_error")]
+    _error: (),
+}
+
+#[derive(Deserialize)]
+struct Call<'a> {
+    #[serde(borrow, rename = "structuredContent")]
+    page: Page<'a>,
+    #[serde(default, rename = "isError")]
+    failed: bool,
+    #[serde(default, rename = "error", deserialize_with = "reject_error")]
+    _error: (),
+}
+
+#[derive(Deserialize)]
+struct Page<'a> {
+    #[serde(borrow, deserialize_with = "page_entries")]
+    items: Vec<Item<'a>>,
+    #[serde(deserialize_with = "page_entries")]
+    positions: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct Item<'a> {
+    #[serde(borrow)]
+    offers: Option<&'a RawValue>,
+    #[serde(flatten)]
+    fields: Value,
+}
+
+pub fn exchange(mut input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<()> {
+    use std::io::{BufRead, Read};
+    let mut frame = Vec::new();
+    let mut read = |limit: u64, data: &mut Vec<u8>| -> Result<bool> {
+        data.clear();
+        let n = input.by_ref().take(limit + 1).read_until(b'\n', data)?;
+        if n as u64 > limit {
             return Err("WTN frame limit exceeded".into());
         }
-        Ok(Some(frame))
+        Ok(n > 0)
     };
-    let policy = read(65536)?.ok_or("missing policy")?;
+    if !read(65536, &mut frame)? {
+        return Err("missing policy".into());
+    }
+    let policy = serde_json::from_slice(&frame)?;
     let request = decide(&policy, None)?;
     writeln!(output, "{request}")?;
     output.flush()?;
-    let Some(reply) = read(1024 * 1024 + 65536)? else {
+    if !read(1024 * 1024 + 65536, &mut frame)? {
         return Ok(());
-    };
-    if reply.get("error").is_some()
-        || reply["jsonrpc"] != "2.0"
-        || !(reply["id"].is_string() || reply["id"].is_number())
+    }
+    let reply: Reply<'_> = serde_json::from_slice(&frame)?;
+    if reply.jsonrpc != "2.0"
+        || !(reply.id.is_string() || reply.id.is_number())
+        || reply.result.failed
     {
         return Err("expected successful MCP response".into());
     }
-    let result = &reply["result"];
-    let page = &result["structuredContent"];
-    let items = rows(result)?;
+    let page = reply.result.page;
     let ids = request["_links"]["next"]["params"]["arguments"]["needs"]
         .as_array()
         .unwrap();
-    if items.len() != ids.len()
-        || page["positions"].as_array().map(Vec::len) != Some(ids.len())
-        || items.iter().zip(ids).any(|(item, id)| {
-            if item.get("error").is_some() {
-                item["id"] != *id || item.get("need").is_some()
-            } else {
-                item["need"] != *id
-            }
-        })
-    {
+    if page.items.len() != ids.len() || page.positions.into_iter().ne(0..ids.len() as u8) {
         return Err("quote page does not match requested needs".into());
     }
-    writeln!(output, "{}", decide(&policy, Some(items))?)?;
+    let mut batch = Vec::with_capacity(ids.len());
+    for (item, id) in page.items.iter().zip(ids) {
+        let q = &item.fields;
+        if q.get("error").is_some() {
+            if q["id"] != *id || q.get("need").is_some() {
+                return Err("mismatched WTN error".into());
+            }
+        } else if q["need"] != *id {
+            return Err("mismatched WTN need".into());
+        }
+        batch.push((q, item.offers));
+    }
+    writeln!(output, "{}", decide(&policy, Some(&batch))?)?;
     Ok(())
 }
 
@@ -418,4 +483,53 @@ fn exchange_binds_order_and_rejects_oversized_or_failed_frames() {
     assert!(run(exact.replacen('\n', "\n ", 1)).is_err());
     reply["result"]["isError"] = true.into();
     assert!(run(format!("{policy}\n{reply}\n")).is_err());
+}
+
+#[test]
+fn exchange_checks_deferred_offers_before_buy_and_limits_page_entries() {
+    let policy = json!({"agent":"a","sellers":["b"],"values":{"a":60,"b":50},"budget":20,"reserve":10,"max_stake":10});
+    let item = |need: &str| {
+        let line = format!("offer {need}.p a 10 b");
+        let hash = format!("{:x}", Sha256::digest(format!("wtn quote v2\n0\n{line}")));
+        json!({"need":need,"payer":"a","quote_id":hash,"cost":10,"stake":10,"balance":30,"shortfall":0,"refused":null,"warnings":[],"spend":{"free":0,"earned":10},"offers":[line]})
+    };
+    let mut reply = json!({"jsonrpc":"2.0","id":"1","result":{"structuredContent":{"items":[item("a"),item("b")],"positions":[0,1]}}});
+    let run = |frame: &Value| {
+        let mut out = Vec::new();
+        exchange(format!("{policy}\n{frame}\n").as_bytes(), &mut out)?;
+        Ok::<Value, async_graphql::Error>(
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().lines().nth(1).unwrap())
+                .unwrap(),
+        )
+    };
+    assert_eq!(run(&reply).unwrap()["need"], "a");
+    for invalid in [
+        Value::Null,
+        json!([1]),
+        json!(["offer a.p a 10 c"]),
+        json!({"x":"bad"}),
+    ] {
+        reply["result"]["structuredContent"]["items"][0]["offers"] = invalid;
+        assert_eq!(run(&reply).unwrap()["need"], "b");
+    }
+    reply["result"]["structuredContent"]["items"][1]["offers"] = json!([]);
+    assert_eq!(run(&reply).unwrap()["decision"], "hold");
+    for pointer in ["/error", "/result/error"] {
+        let mut failed = reply.clone();
+        if pointer == "/error" {
+            failed["error"] = Value::Null;
+        } else {
+            failed["result"]["error"] = json!({});
+        }
+        assert!(run(&failed).is_err());
+    }
+    for key in ["items", "positions"] {
+        let mut large = reply.clone();
+        large["result"]["structuredContent"][key] = if key == "items" {
+            json!(vec![json!({}); 65])
+        } else {
+            json!(vec![0; 65])
+        };
+        assert!(run(&large).unwrap_err().message.contains("at most 64"));
+    }
 }
