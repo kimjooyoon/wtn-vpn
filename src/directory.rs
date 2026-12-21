@@ -1,0 +1,224 @@
+use super::*;
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    process::{Command, Stdio},
+    time::Instant,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    device_id: String,
+    user_id: String,
+    department: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Directory {
+    organization: String,
+    devices: BTreeMap<String, Binding>,
+}
+
+fn guid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn get(token: &str, path: &str) -> Result<Value> {
+    let url = format!("https://graph.microsoft.com/v1.0/{path}");
+    let mut cmd = Command::new("/usr/bin/curl")
+        .env_clear()
+        .args([
+            "-q",
+            "--silent",
+            "--fail",
+            "--proto",
+            "=https",
+            "--max-time",
+            "6",
+            "--max-filesize",
+            "65536",
+            "--header",
+            "@-",
+            "--url",
+            &url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let sent = writeln!(cmd.stdin.take().unwrap(), "Authorization: Bearer {token}");
+    let response = cmd.wait_with_output()?;
+    sent?;
+    ensure!(
+        response.status.success(),
+        "Graph unavailable; issuance denied"
+    );
+    Ok(serde_json::from_slice(&response.stdout)?)
+}
+
+fn authorize(
+    dir: &Directory,
+    p: &policy::Policy,
+    mut fetch: impl FnMut(&str) -> Result<Value>,
+) -> Result<()> {
+    ensure!(
+        dir.organization == p.organization && p.expires_at.saturating_sub(p.issued_at) <= 300,
+        "Graph requires matching organization and lease <=300s"
+    );
+    for g in &p.grants {
+        let b = dir.devices.get(&g.device).context("unbound certificate")?;
+        ensure!(
+            guid(&b.device_id) && guid(&b.user_id) && b.department == g.department,
+            "invalid device binding"
+        );
+        let device = fetch(&format!(
+            "deviceManagement/managedDevices/{}?$select=id,userId,operatingSystem,complianceState,managementState",
+            b.device_id
+        ))?;
+        ensure!(
+            device["id"] == b.device_id
+                && device["userId"] == b.user_id
+                && device["operatingSystem"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("macos"))
+                && device["complianceState"] == "compliant"
+                && device["managementState"] == "managed",
+            "Intune denied"
+        );
+        let user = fetch(&format!(
+            "users/{}?$select=id,accountEnabled,department",
+            b.user_id
+        ))?;
+        ensure!(
+            user["id"] == b.user_id
+                && user["accountEnabled"] == true
+                && user["department"] == g.department,
+            "Entra denied"
+        );
+    }
+    Ok(())
+}
+
+pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
+    if p.grants.is_empty() {
+        return Ok(());
+    }
+    let file = root.join("bindings.json");
+    if let Err(e) = fs::symlink_metadata(&file)
+        && e.kind() == std::io::ErrorKind::NotFound
+        && !p.organization.starts_with("mdm.")
+        && !p.organization.starts_with("entra.")
+    {
+        return Ok(());
+    }
+    let private = |path: &Path, max: u64| -> Result<String> {
+        let m = fs::symlink_metadata(path)?;
+        ensure!(
+            m.is_file() && m.len() <= max && m.permissions().mode() & 0o077 == 0,
+            "expected private Graph configuration"
+        );
+        Ok(fs::read_to_string(path)?)
+    };
+    let dir: Directory = serde_json::from_str(&private(&file, 262144)?)?;
+    if p.organization.starts_with("mdm.") {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        ensure!(
+            p.organization == dir.organization && p.live(now) && p.expires_at - p.issued_at <= 300,
+            "MDM scope or lifetime"
+        );
+        let folder = root.join("mdm");
+        let meta = fs::symlink_metadata(&folder)?;
+        ensure!(
+            meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
+            "private MDM state required"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for g in &p.grants {
+            let b = dir.devices.get(&g.device).context("unbound VPN identity")?;
+            ensure!(
+                b.department == g.department
+                    && !b.user_id.is_empty()
+                    && b.device_id.len() == 64
+                    && b.device_id.bytes().all(|c| c.is_ascii_hexdigit())
+                    && seen.insert(&b.device_id),
+                "MDM binding mismatch"
+            );
+            let d: Value =
+                serde_json::from_str(&private(&folder.join(&b.device_id), 16 * 1024 * 1024)?)?;
+            ensure!(
+                d["phase"] == "active"
+                    && ["expires", "posture_until"]
+                        .iter()
+                        .all(|k| d[*k].as_u64().is_some_and(|t| t >= p.expires_at)),
+                "fresh WTN MDM security report required"
+            );
+        }
+        return Ok(());
+    }
+    let raw = private(&root.join("graph.token"), 32768)?;
+    let token = raw.trim();
+    ensure!(
+        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid Graph credential"
+    );
+    let start = Instant::now();
+    authorize(&dir, p, |path| {
+        ensure!(
+            start.elapsed() < Duration::from_secs(60),
+            "Graph evaluation timeout"
+        );
+        get(token, path)
+    })?;
+    ensure!(
+        p.live(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
+        "expired during evaluation"
+    );
+    Ok(())
+}
+
+#[test]
+fn directory_requires_both() {
+    let d = "11111111-1111-1111-1111-111111111111";
+    let u = "22222222-2222-2222-2222-222222222222";
+    let pin = "a".repeat(64);
+    let dir:Directory=serde_json::from_value(json!({"organization":"org","devices":{(pin.clone()):{"device_id":d,"user_id":u,"department":"dev"}}})).unwrap();
+    let p:policy::Policy=serde_json::from_value(json!({"organization":"org","reason":"test","revision":1,"issued_at":100,"expires_at":400,"attempt_limit":2,"grants":[{"device":pin,"department":"dev","local":"10.0.0.1","remote":"10.0.0.2","endpoint":"192.0.2.1:443","peer_sha256":"b".repeat(64),"tcp":[443],"udp":[]}]})).unwrap();
+    let dev = json!({"id":d,"userId":u,"operatingSystem":"macOS","managementState":"managed","complianceState":"compliant"});
+    let user = json!({"id":u,"department":"dev","accountEnabled":true});
+    let test = |dev: &Value, user: &Value| {
+        authorize(&dir, &p, |path| {
+            Ok(if path.starts_with("users/") {
+                user.clone()
+            } else {
+                dev.clone()
+            })
+        })
+    };
+    test(&dev, &user).unwrap();
+    for key in [
+        "id",
+        "userId",
+        "operatingSystem",
+        "managementState",
+        "complianceState",
+    ] {
+        let mut bad = dev.clone();
+        bad[key] = Value::Null;
+        assert!(test(&bad, &user).is_err());
+    }
+    for key in ["id", "department", "accountEnabled"] {
+        let mut bad = user.clone();
+        bad[key] = json!(false);
+        assert!(test(&dev, &bad).is_err());
+    }
+    assert!(authorize(&dir, &p, |_| anyhow::bail!("offline")).is_err());
+}

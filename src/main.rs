@@ -1,3 +1,4 @@
+mod directory;
 #[cfg(any(test, target_os = "macos"))]
 mod flows;
 #[cfg(target_os = "macos")]

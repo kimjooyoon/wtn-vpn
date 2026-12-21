@@ -242,6 +242,7 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     let unchanged = current.as_ref() == Some(&desired);
     if !unchanged {
         desired.check(current.as_ref())?;
+        directory::check(dir, &desired)?;
     }
     let line = format!("wtn-vpn/v1 {}", serde_json::to_string(&desired)?);
     let plan = hash(&serde_json::to_vec(&(&base, &line))?);

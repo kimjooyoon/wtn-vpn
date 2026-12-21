@@ -11,3 +11,7 @@
 keys/
 policy.lines
 trust.json
+
+bindings.json
+graph.token
+mdm/

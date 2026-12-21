@@ -11,6 +11,26 @@ fn run(program: &str, args: &[&str]) {
 }
 fn main() {
     assert_eq!(std::env::consts::OS, "macos", "requires macOS");
+    let distribution = match std::env::args().nth(1).as_deref() {
+        None => None,
+        Some("distribution") => {
+            let app = std::env::var("WTN_APP_IDENTITY").expect("Developer ID Application identity");
+            let installer =
+                std::env::var("WTN_INSTALLER_IDENTITY").expect("Developer ID Installer identity");
+            let profile = std::env::var("WTN_NOTARY_PROFILE").expect("notarytool keychain profile");
+            assert!(
+                app.starts_with("Developer ID Application: ")
+                    && installer.starts_with("Developer ID Installer: ")
+                    && !profile.is_empty()
+            );
+            assert_eq!(
+                app.strip_prefix("Developer ID Application: "),
+                installer.strip_prefix("Developer ID Installer: ")
+            );
+            Some((app, installer, profile))
+        }
+        _ => panic!("expected distribution"),
+    };
     run(
         "cargo",
         &[
@@ -52,10 +72,25 @@ fn main() {
     for exe in ["WTNTray", "wtn-vpn"] {
         let exe = bin.join(exe);
         let path = exe.to_str().unwrap();
-        run(
-            "codesign",
-            &["--force", "--sign", "-", "--options", "runtime", path],
-        );
+        if let Some((app, _, _)) = &distribution {
+            run(
+                "codesign",
+                &[
+                    "--force",
+                    "--sign",
+                    app,
+                    "--timestamp",
+                    "--options",
+                    "runtime",
+                    path,
+                ],
+            );
+        } else {
+            run(
+                "codesign",
+                &["--force", "--sign", "-", "--options", "runtime", path],
+            );
+        }
         run("codesign", &["--verify", "--strict", path]);
     }
     for (kind, label) in [
@@ -67,26 +102,55 @@ fn main() {
         fs::create_dir(lib.join(kind)).unwrap();
         fs::copy(&source, lib.join(kind).join(format!("{label}.plist"))).unwrap();
     }
-    let output = "target/WTNVPN.pkg";
-    run(
-        "pkgbuild",
-        &[
-            "--root",
-            stage.to_str().unwrap(),
-            "--ownership",
-            "recommended",
-            "--install-location",
-            "/",
-            "--identifier",
-            "io.github.kimjooyoon.wtn-vpn",
-            "--version",
-            env!("CARGO_PKG_VERSION"),
-            output,
-        ],
-    );
-    run("pkgutil", &["--payload-files", output]);
+    let temp = format!("target/WTNVPN-{}.pkg", std::process::id());
+    let mut args = vec![
+        "--root",
+        stage.to_str().unwrap(),
+        "--ownership",
+        "recommended",
+        "--install-location",
+        "/",
+        "--identifier",
+        "io.github.kimjooyoon.wtn-vpn",
+        "--version",
+        env!("CARGO_PKG_VERSION"),
+    ];
+    if let Some((_, installer, _)) = &distribution {
+        args.extend(["--sign", installer.as_str(), "--timestamp"]);
+    }
+    args.push(&temp);
+    run("pkgbuild", &args);
+    run("pkgutil", &["--payload-files", &temp]);
     fs::remove_dir_all(stage).unwrap();
-    println!(
-        r#"{{"package":"target/WTNVPN.pkg","signing":"ad-hoc binaries","notarized":false,"installed":false}}"#
-    );
+    if let Some((_, _, profile)) = distribution {
+        run("pkgutil", &["--check-signature", &temp]);
+        run(
+            "xcrun",
+            &[
+                "notarytool",
+                "submit",
+                &temp,
+                "--keychain-profile",
+                &profile,
+                "--wait",
+                "--timeout",
+                "30m",
+            ],
+        );
+        run("xcrun", &["stapler", "staple", &temp]);
+        run("xcrun", &["stapler", "validate", &temp]);
+        run(
+            "spctl",
+            &["--assess", "--type", "install", "--verbose", &temp],
+        );
+        fs::rename(temp, "target/WTNVPN-distribution.pkg").unwrap();
+        println!(
+            r#"{{"package":"target/WTNVPN-distribution.pkg","notarized":true,"installed":false}}"#
+        );
+    } else {
+        fs::rename(temp, "target/WTNVPN.pkg").unwrap();
+        println!(
+            r#"{{"package":"target/WTNVPN.pkg","signing":"ad-hoc binaries","notarized":false,"installed":false}}"#
+        );
+    }
 }
