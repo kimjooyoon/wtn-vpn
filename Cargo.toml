@@ -1,5 +1,5 @@
 [workspace]
-members = ["contract","market","tools","vendor/cosmwasm-crypto"]
+members = ["issuer","contract","market","tools","vendor/cosmwasm-crypto"]
 default-members = ["."]
 resolver = "2"
 

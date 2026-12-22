@@ -875,3 +875,50 @@ fn factored_stream_checks_the_selected_offer_and_rejects_invalid_sources() {
     disabled["factor"] = false.into();
     assert!(run(&disabled, &page).is_err());
 }
+
+pub fn issuance(value: &Value) -> Result<Value> {
+    use bech32::{Bech32, primitives::decode::CheckedHrpstring};
+    let terms: wtn_issuer::Terms = serde_json::from_value(value.clone())?;
+    for wallet in [&terms.team, &terms.pool] {
+        let checked = CheckedHrpstring::new::<Bech32>(wallet.as_str())?;
+        if checked.hrp().as_str() != "osmo"
+            || !matches!(checked.byte_iter().len(), 20 | 32)
+            || wallet.as_str().bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err("canonical osmo wallet required".into());
+        }
+    }
+    if terms.team == terms.pool
+        || !(2..=2_000_000_000).contains(&terms.supply)
+        || !terms.supply.is_multiple_of(2)
+        || terms.expires_height == 0
+        || !(1..=50).contains(&terms.chain_id.len())
+        || !terms
+            .chain_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("invalid issuance terms".into());
+    }
+    Ok(
+        json!({"issued":false,"signed":false,"per_wallet":terms.supply/2,"instantiate":{"sender":terms.team,"admin":null,"funds":[],"msg":terms},"_links":{"artifact":{"argv":["cargo","escrow"],"file":"target/wtn_issuer.wasm"},"state":{"contract":"{issuer}","query":{"state":{}}},"next":{"contract":"{issuer}","query":{"next":{}},"signer":terms.pool,"requires":["verify chain, code checksum, immutable issuer address and exact terms"]}}}),
+    )
+}
+
+#[test]
+fn wallet_intent_rejects_wrong_network_and_duplicate_roles() {
+    use bech32::{Bech32, Hrp, encode};
+    let wallet = |prefix: &str, b| encode::<Bech32>(Hrp::parse(prefix).unwrap(), &[b; 20]).unwrap();
+    let mut value = json!({"team":wallet("osmo",1),"pool":wallet("osmo",2),"supply":500,"fee_limit":"0","chain_id":"test-1","expires_height":300});
+    let plan = issuance(&value).unwrap();
+    assert_eq!(plan["instantiate"]["msg"], value);
+    assert_eq!(plan["per_wallet"], 250);
+    for bad in [
+        wallet("osmo", 1),
+        wallet("cosmos", 2),
+        wallet("osmo", 2) + "x",
+    ] {
+        value["pool"] = bad.into();
+        assert!(issuance(&value).is_err());
+    }
+}

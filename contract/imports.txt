@@ -3,6 +3,8 @@ addr_canonicalize
 addr_humanize
 addr_validate
 db_next
+db_next_key
+db_next_value
 db_read
 db_remove
 db_scan

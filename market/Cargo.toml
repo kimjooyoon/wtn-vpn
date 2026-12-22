@@ -11,3 +11,5 @@ serde={version="1",features=["derive"]}
 futures-lite="2"
 access-escrow={path="../contract"}
 sha2="0.10"
+bech32="0.11"
+wtn-issuer={path="../issuer"}
