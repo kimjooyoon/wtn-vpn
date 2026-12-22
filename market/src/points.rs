@@ -33,10 +33,10 @@ fn identifier(s: &str) -> bool {
         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-type Candidate<'a> = (&'a Value, Option<&'a RawValue>);
+type Candidate<'a> = (&'a Value, Option<&'a RawValue>, Option<&'a str>);
 
 fn verified(
-    (q, raw): Candidate<'_>,
+    (q, raw, source): Candidate<'_>,
     agent: &str,
     sellers: &[Value],
     need: &str,
@@ -58,11 +58,29 @@ fn verified(
     } else {
         &q["offers"]
     };
+    if source.is_none() && q.get("offer_source").is_some() {
+        return None;
+    }
+    let mut rebound = String::new();
     for line in offers.as_array()? {
         let line = line.as_str()?;
         if line.contains(['\n', '\r']) {
             return None;
         }
+        let line = if let Some(original) = source {
+            let suffix = line
+                .strip_prefix("offer ")?
+                .strip_prefix(original)?
+                .strip_prefix('.')?;
+            rebound.clear();
+            rebound.push_str("offer ");
+            rebound.push_str(need);
+            rebound.push('.');
+            rebound.push_str(suffix);
+            rebound.as_str()
+        } else {
+            line
+        };
         digest.update(b"\n");
         digest.update(line);
         if line.starts_with("# ") {
@@ -134,7 +152,7 @@ fn rows(quotes: &Value) -> Result<&[Value]> {
 }
 
 pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
-    let batch: Vec<_> = rows(quotes)?.iter().map(|q| (q, None)).collect();
+    let batch: Vec<_> = rows(quotes)?.iter().map(|q| (q, None, None)).collect();
     decide(policy, Some(&batch))
 }
 
@@ -162,7 +180,7 @@ fn decide(policy: &Value, quotes: Option<&[Candidate<'_>]>) -> Result<Value> {
             "_links":{"next":{"method":"tools/call","params":{"name":"quotes","arguments":{"needs":needs.keys().collect::<Vec<_>>(),"compact":true},"_meta":{"io.github.kimjooyoon/structuredOnly":true}}}}}));
     };
     let mut candidates = Vec::new();
-    for &(q, raw) in quotes {
+    for &(q, raw, source) in quotes {
         let (Some(need), Some(hash), Some(cost), Some(stake), Some(balance)) = (
             q["need"].as_str(),
             q["quote_id"].as_str(),
@@ -193,7 +211,7 @@ fn decide(policy: &Value, quotes: Option<&[Candidate<'_>]>) -> Result<Value> {
         {
             continue;
         }
-        candidates.push((value - cost, need, cost, stake, hash, (q, raw)));
+        candidates.push((value - cost, need, cost, stake, hash, (q, raw, source)));
     }
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
     let Some((best_surplus, need, cost, stake, hash, _)) =
@@ -311,6 +329,9 @@ pub fn exchange(
         let key = watch.then(|| <[u8; 32]>::from(Sha256::digest(&frame)));
         let mut request = decide(&policy, None)?;
         let next = &mut request["_links"]["next"];
+        if stream && policy["factor"] == true {
+            next["params"]["arguments"]["factor"] = true.into();
+        }
         if let Some(key) = key {
             let since = hold
                 .as_ref()
@@ -392,7 +413,31 @@ fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
         } else if q["need"] != *id {
             return Err("mismatched WTN need".into());
         }
-        batch.push((q, item.offers));
+        if let Some(index) = q.get("offer_source") {
+            let source = index
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&i| i < batch.len())
+                .and_then(|i| page.items.get(i))
+                .ok_or("expected earlier offer source")?;
+            if request["_links"]["next"]["params"]["arguments"]["factor"] != true
+                || item.offers.is_some()
+                || q.get("error").is_some()
+                || source.fields.get("offer_source").is_some()
+                || source.fields.get("error").is_some()
+                || id.as_str().is_none_or(|s| s.len() > 100)
+            {
+                return Err("invalid offer source".into());
+            }
+            let name = source.fields["need"]
+                .as_str()
+                .filter(|s| s.len() <= 100)
+                .ok_or("invalid source need")?;
+            let raw = source.offers.ok_or("missing source offers")?;
+            batch.push((q, Some(raw), Some(name)));
+        } else {
+            batch.push((q, item.offers, None));
+        }
     }
     decide(policy, Some(&batch))
 }
@@ -703,4 +748,54 @@ fn watch_only_repeats_a_hold_for_the_same_policy_and_revision() {
     buy["items"][0] = json!({"need":"n","payer":"a","shortfall":0,"warnings":[],"refused":null,"balance":30,"cost":10,"stake":10,"offers":["offer n.x a 10 b"],"spend":{"free":0,"earned":10},"quote_id":"9d19bf8480cdcb3d7424a99429f95f15d9a8e9688056749215c4bfe6c064a953"});
     assert_eq!(run(&[(&policy, &buy)]).unwrap()[1]["decision"], "buy");
     assert!(run(&[(&policy, &buy), poll]).is_err());
+}
+
+#[test]
+fn factored_stream_checks_the_selected_offer_and_rejects_invalid_sources() {
+    let policy = json!({"factor":true,"agent":"a","budget":20,"reserve":10,"max_stake":10,"sellers":["b"],"values":{"m":0,"n":40,"z":0}});
+    let source = json!({"need":"m","offers":["offer m.x a 10 b"]});
+    let target = json!({"need":"n","payer":"a","shortfall":0,"warnings":[],"refused":null,"balance":30,"cost":10,"stake":10,"offer_source":0,"spend":{"free":0,"earned":10},"quote_id":"9d19bf8480cdcb3d7424a99429f95f15d9a8e9688056749215c4bfe6c064a953"});
+    let page = json!({"items":[source,target,{"need":"z","offer_source":0}],"positions":[0,1,2]});
+    let run = |p: &Value, page: &Value| {
+        let reply = json!({"jsonrpc":"2.0","id":"wtn-route-1","result":{"structuredContent":page}});
+        let mut output = Vec::new();
+        exchange(format!("{p}\n{reply}\n").as_bytes(), &mut output, true)?;
+        let mut lines = std::str::from_utf8(&output).unwrap().lines();
+        let query: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(
+            query["_links"]["next"]["params"]["arguments"]["factor"],
+            true
+        );
+        Ok::<Value, async_graphql::Error>(serde_json::from_str(lines.next().unwrap()).unwrap())
+    };
+    let buy = run(&policy, &page).unwrap();
+    assert_eq!(buy["decision"], "buy");
+    assert_eq!(
+        buy["_links"]["next"]["params"]["arguments"]["quote_id"],
+        target["quote_id"]
+    );
+    for line in [
+        "offer n.x a 10 b",
+        "offer m.x a 10 c",
+        "offer m.x a 9 b",
+        "offer m.x a 10 b check-bad",
+    ] {
+        let mut changed = page.clone();
+        changed["items"][0]["offers"][0] = line.into();
+        assert_eq!(run(&policy, &changed).unwrap()["decision"], "hold");
+    }
+    for bad in [json!(1), json!(2), json!(-1), json!(null), json!("0")] {
+        let mut changed = page.clone();
+        changed["items"][1]["offer_source"] = bad;
+        assert!(run(&policy, &changed).is_err());
+    }
+    let mut changed = page.clone();
+    changed["items"][2]["offer_source"] = 1.into();
+    assert!(run(&policy, &changed).is_err());
+    changed = page.clone();
+    changed["items"][1]["offers"] = json!([]);
+    assert!(run(&policy, &changed).is_err());
+    let mut disabled = policy.clone();
+    disabled["factor"] = false.into();
+    assert!(run(&disabled, &page).is_err());
 }
