@@ -196,7 +196,13 @@ fn schema(input: Value) -> Schema<Root, EmptyMutation, EmptySubscription> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         Some("route") => {
-            points::exchange(io::stdin().lock(), io::stdout().lock()).map_err(|e| e.message)?
+            let stream = match env::args().nth(2).as_deref() {
+                None => false,
+                Some("--stream") if env::args().nth(3).is_none() => true,
+                _ => return Err("expected route [--stream]".into()),
+            };
+            points::exchange(io::stdin().lock(), io::stdout().lock(), stream)
+                .map_err(|e| e.message)?
         }
         Some("schema") => print!("{}", schema(Value::Null).sdl()),
         Some("query") => {
@@ -215,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => println!(
             "{}",
-            json!({"_links":{"route":{"argv":["access-market","route"],"stdin":["policy","quotes.jsonrpc"],"stdout":["quotes._links.next","buy|hold"]},"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
+            json!({"_links":{"route_stream":{"argv":["access-market","route","--stream"],"repeat":["policy","relay _links.next unchanged","decision"],"in_flight":1},"route":{"argv":["access-market","route"],"stdin":["policy","quotes.jsonrpc"],"stdout":["quotes._links.next","buy|hold"]},"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
         ),
     }
     Ok(())

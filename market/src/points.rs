@@ -278,7 +278,11 @@ struct Item<'a> {
     fields: Value,
 }
 
-pub fn exchange(mut input: impl std::io::BufRead, mut output: impl std::io::Write) -> Result<()> {
+pub fn exchange(
+    mut input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+    stream: bool,
+) -> Result<()> {
     use std::io::{BufRead, Read};
     let mut frame = Vec::new();
     let mut read = |limit: u64, data: &mut Vec<u8>| -> Result<bool> {
@@ -289,17 +293,46 @@ pub fn exchange(mut input: impl std::io::BufRead, mut output: impl std::io::Writ
         }
         Ok(n > 0)
     };
-    if !read(65536, &mut frame)? {
-        return Err("missing policy".into());
+    let mut sequence = 0u64;
+    loop {
+        if !read(65536, &mut frame)? {
+            return if stream {
+                Ok(())
+            } else {
+                Err("missing policy".into())
+            };
+        }
+        let policy = serde_json::from_slice(&frame)?;
+        let mut request = decide(&policy, None)?;
+        let next = &mut request["_links"]["next"];
+        if stream {
+            sequence = sequence.checked_add(1).ok_or("route sequence exhausted")?;
+            next["jsonrpc"] = "2.0".into();
+            next["id"] = format!("wtn-route-{sequence}").into();
+        }
+        writeln!(output, "{request}")?;
+        output.flush()?;
+        if !read(1024 * 1024 + 65536, &mut frame)? {
+            return if stream {
+                Err("missing WTN reply".into())
+            } else {
+                Ok(())
+            };
+        }
+        let reply: Reply<'_> = serde_json::from_slice(&frame)?;
+        if stream && reply.id != request["_links"]["next"]["id"] {
+            return Err("unexpected WTN reply ID".into());
+        }
+        let decision = answer(&policy, &request, reply)?;
+        writeln!(output, "{decision}")?;
+        output.flush()?;
+        if !stream {
+            return Ok(());
+        }
     }
-    let policy = serde_json::from_slice(&frame)?;
-    let request = decide(&policy, None)?;
-    writeln!(output, "{request}")?;
-    output.flush()?;
-    if !read(1024 * 1024 + 65536, &mut frame)? {
-        return Ok(());
-    }
-    let reply: Reply<'_> = serde_json::from_slice(&frame)?;
+}
+
+fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
     if reply.jsonrpc != "2.0"
         || !(reply.id.is_string() || reply.id.is_number())
         || reply.result.failed
@@ -325,8 +358,7 @@ pub fn exchange(mut input: impl std::io::BufRead, mut output: impl std::io::Writ
         }
         batch.push((q, item.offers));
     }
-    writeln!(output, "{}", decide(&policy, Some(&batch))?)?;
-    Ok(())
+    decide(policy, Some(&batch))
 }
 
 #[test]
@@ -446,7 +478,7 @@ fn exchange_binds_order_and_rejects_oversized_or_failed_frames() {
     let mut reply = json!({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"items":[{"id":"n","error":"missing"}],"positions":[0]}}});
     let run = |text: String| {
         let mut out = Vec::new();
-        let result = exchange(text.as_bytes(), &mut out);
+        let result = exchange(text.as_bytes(), &mut out, false);
         let lines = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -496,7 +528,7 @@ fn exchange_checks_deferred_offers_before_buy_and_limits_page_entries() {
     let mut reply = json!({"jsonrpc":"2.0","id":"1","result":{"structuredContent":{"items":[item("a"),item("b")],"positions":[0,1]}}});
     let run = |frame: &Value| {
         let mut out = Vec::new();
-        exchange(format!("{policy}\n{frame}\n").as_bytes(), &mut out)?;
+        exchange(format!("{policy}\n{frame}\n").as_bytes(), &mut out, false)?;
         Ok::<Value, async_graphql::Error>(
             serde_json::from_str(std::str::from_utf8(&out).unwrap().lines().nth(1).unwrap())
                 .unwrap(),
@@ -531,5 +563,58 @@ fn exchange_checks_deferred_offers_before_buy_and_limits_page_entries() {
             json!(vec![0; 65])
         };
         assert!(run(&large).unwrap_err().message.contains("at most 64"));
+    }
+}
+
+#[test]
+fn stream_rechecks_each_policy_and_stops_on_stale_or_missing_replies() {
+    let policy = json!({"agent":"a","sellers":["b"],"values":{"n":40},"budget":20,"reserve":10,"max_stake":10});
+    let item = json!({"need":"n","payer":"a","shortfall":0,"warnings":[],"refused":null,"balance":30,"cost":10,"stake":10,"offers":["offer n.x a 10 b"],"spend":{"free":0,"earned":10},"quote_id":"9d19bf8480cdcb3d7424a99429f95f15d9a8e9688056749215c4bfe6c064a953"});
+    let reply = |id: usize| json!({"jsonrpc":"2.0","id":format!("wtn-route-{id}"),"result":{"structuredContent":{"items":[item],"positions":[0]}}});
+    let mut input = String::new();
+    for (i, (key, value)) in [
+        ("budget", json!(20)),
+        ("sellers", json!(["c"])),
+        ("reserve", json!(11)),
+        ("budget", json!(19)),
+        ("agent", json!("d")),
+        ("max_stake", json!(9)),
+        ("budget", json!(20)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut next = policy.clone();
+        next[key] = value;
+        input += &format!("{next}\n{}\n", reply(i + 1));
+    }
+    let mut out = Vec::new();
+    exchange(input.as_bytes(), &mut out, true).unwrap();
+    let lines = std::str::from_utf8(&out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 14);
+    for (i, pair) in lines.as_chunks::<2>().0.iter().enumerate() {
+        let next = &pair[0]["_links"]["next"];
+        assert_eq!(next["id"], reply(i + 1)["id"]);
+        assert_eq!(next["jsonrpc"], "2.0");
+        assert_eq!(
+            pair[1]["decision"],
+            if i == 0 || i == 6 { "buy" } else { "hold" }
+        );
+    }
+    for bad in [
+        String::new(),
+        reply(7).to_string(),
+        reply(9).to_string(),
+        "x".repeat(1114113),
+    ] {
+        let mut bytes = Vec::new();
+        let data = format!("{input}{policy}\n{bad}");
+        assert!(exchange(data.as_bytes(), &mut bytes, true).is_err());
+        assert!(bytes.starts_with(&out));
+        assert_eq!(std::str::from_utf8(&bytes).unwrap().lines().count(), 15);
     }
 }
