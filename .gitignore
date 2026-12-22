@@ -15,3 +15,5 @@ trust.json
 bindings.json
 graph.token
 mdm/
+/.worktrees/
+/.claude/worktrees/
