@@ -56,7 +56,7 @@ pub fn opportunities(spec: &Value) -> Result<Value> {
         json!({"unit":"WTN","decision":"scan","settled":false,"access_granted":false,
         "_links":{"next":{"method":"tools/call","params":{"name":"demand","arguments":{
         "who":agent,"cost":costs[0],"costs":costs,"limit":limits,"screened":true,"assigned_only":true,
-        "winner_only":true,"curve_only":true,"include_ids":true,"since":"start","delta":true,"save_policy":true},"_meta":{"io.github.kimjooyoon/links":true,"io.github.kimjooyoon/structuredOnly":true}}}}}),
+        "winner_only":true,"curve_only":true,"include_groups":true,"since":"start","delta":true,"save_policy":true},"_meta":{"io.github.kimjooyoon/links":true,"io.github.kimjooyoon/structuredOnly":true}}}}}),
     )
 }
 
@@ -73,6 +73,7 @@ fn seller_screen_bounds_every_option_and_never_grants_access() {
         "assigned_only",
         "screened",
         "winner_only",
+        "include_groups",
         "delta",
         "save_policy",
     ] {
