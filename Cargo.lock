@@ -1324,7 +1324,7 @@ dependencies = [
 [[package]]
 name = "formal"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/formal#be316442d3a24ff51492bad46d413de8b42f82ab"
+source = "git+https://github.com/kimjooyoon/formal#6cabe5351f7361442830b929f1071dc5acc73a99"
 dependencies = [
  "serde",
  "serde_json",
@@ -1718,7 +1718,7 @@ dependencies = [
 [[package]]
 name = "lines"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/lines#6b4db5d395901c581892eae4743cb88592cad905"
+source = "git+https://github.com/kimjooyoon/lines#fdfa1e9d9815076893f8e3e95b76c9b23cb25a74"
 dependencies = [
  "bytemuck",
  "compact_str",
