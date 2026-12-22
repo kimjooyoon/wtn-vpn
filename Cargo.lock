@@ -1720,7 +1720,7 @@ dependencies = [
 [[package]]
 name = "lines"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/lines#4101449a9a96b9df331ff1db877d63e25aa59df7"
+source = "git+https://github.com/kimjooyoon/lines#75188d44d4239c97c22338681a602a0a0b7bb341"
 dependencies = [
  "bytemuck",
  "compact_str",
