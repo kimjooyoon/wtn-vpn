@@ -57,59 +57,32 @@ fn main() {
             && String::from_utf8_lossy(&probe.stderr).contains("managed endpoint: policy required"),
         "package requires a managed daemon"
     );
-    let tray = bin.join("WTNTray");
-    let tray = tray.to_str().unwrap();
-    run(
-        "swiftc",
-        &[
-            "-target",
-            if cfg!(target_arch = "aarch64") {
-                "arm64-apple-macosx13.0"
-            } else {
-                "x86_64-apple-macosx13.0"
-            },
-            "-swift-version",
-            "6",
-            "-O",
-            "macos/Tray.swift",
-            "-o",
-            tray,
-        ],
-    );
-    run(tray, &["--self-test"]);
-    for exe in ["WTNTray", "wtn-vpn"] {
-        let exe = bin.join(exe);
-        let path = exe.to_str().unwrap();
-        if let Some((app, _, _)) = &distribution {
-            run(
-                "codesign",
-                &[
-                    "--force",
-                    "--sign",
-                    app,
-                    "--timestamp",
-                    "--options",
-                    "runtime",
-                    path,
-                ],
-            );
-        } else {
-            run(
-                "codesign",
-                &["--force", "--sign", "-", "--options", "runtime", path],
-            );
-        }
-        run("codesign", &["--verify", "--strict", path]);
+    let path = daemon.to_str().unwrap();
+    if let Some((app, _, _)) = &distribution {
+        run(
+            "codesign",
+            &[
+                "--force",
+                "--sign",
+                app,
+                "--timestamp",
+                "--options",
+                "runtime",
+                path,
+            ],
+        );
+    } else {
+        run(
+            "codesign",
+            &["--force", "--sign", "-", "--options", "runtime", path],
+        );
     }
-    for (kind, label) in [
-        ("LaunchAgents", "io.github.kimjooyoon.wtn-tray"),
-        ("LaunchDaemons", "io.github.kimjooyoon.wtn-vpn"),
-    ] {
-        let source = format!("macos/{label}.plist");
-        run("plutil", &["-lint", &source]);
-        fs::create_dir(lib.join(kind)).unwrap();
-        fs::copy(&source, lib.join(kind).join(format!("{label}.plist"))).unwrap();
-    }
+    run("codesign", &["--verify", "--strict", path]);
+    let plist = "io.github.kimjooyoon.wtn-vpn.plist";
+    let source = format!("macos/{plist}");
+    run("plutil", &["-lint", &source]);
+    fs::create_dir(lib.join("LaunchDaemons")).unwrap();
+    fs::copy(&source, lib.join("LaunchDaemons").join(plist)).unwrap();
     let temp = format!("target/WTNVPN-{}.pkg", std::process::id());
     let mut args = vec![
         "--root",

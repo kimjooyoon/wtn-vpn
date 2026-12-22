@@ -68,7 +68,7 @@ async fn run() -> Result<Value> {
                     json!({"managed":true,"_links":{"observe":{"argv":["wtn-vpn","mac","status"]}}}),
                 );
             }
-            ["graph", "mac_status" | "mac_tray"] | ["mac", "daemon" | "status" | "check"] => {}
+            ["graph", "mac_status"] | ["mac", "daemon" | "status" | "check"] => {}
             _ => anyhow::bail!("managed endpoint: policy required"),
         }
     }
