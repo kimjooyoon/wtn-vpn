@@ -23,8 +23,78 @@ pub fn allocation(spec: &Value) -> Result<Value> {
     Ok(
         json!({"unit":"WTN","issued":false,"supply":total,"team":{"account":team,"points":half},"pool":{"account":pool,"points":half},
         "events":[format!("deposit {team} {half}"),format!("deposit {pool} {half}")],
-        "_links":{"seal":{"command":"wtn-chain","operation":"init-fixed","requires":["signed_initial_market","distinct_validators"]}}}),
+        "_links":{"seal":{"command":"wtn-chain","operation":"init-agents","argv_template":["wtn-chain","{node}","init-agents","{market}",team,"{team_public_key}",pool,"{pool_public_key}","{validator_public_keys...}"],"requires":["signed_initial_market","distinct_registered_wallet_keys","3..64 distinct validators"]}}}),
     )
+}
+
+pub fn opportunities(spec: &Value) -> Result<Value> {
+    let agent = account(&spec["agent"])?;
+    let budget = spec["budget"].as_u64().ok_or("point budget required")?;
+    let options = spec["options"]
+        .as_array()
+        .filter(|a| (1..=256).contains(&a.len()))
+        .ok_or("expected 1-256 options")?;
+    let mut costs = Vec::with_capacity(options.len());
+    let mut limits = Vec::with_capacity(options.len());
+    for option in options {
+        let cost = option["cost"]
+            .as_u64()
+            .filter(|&n| n <= 256_000_000_000)
+            .ok_or("invalid group cost")?;
+        let capacity = option["capacity"]
+            .as_u64()
+            .filter(|n| (1..=50).contains(n))
+            .ok_or("invalid capacity")?;
+        let limit = capacity.min(budget.checked_div(cost).unwrap_or(capacity));
+        if limit == 0 {
+            return Err("option exceeds point budget".into());
+        }
+        costs.push(cost);
+        limits.push(limit);
+    }
+    Ok(
+        json!({"unit":"WTN","decision":"scan","settled":false,"access_granted":false,
+        "_links":{"next":{"method":"tools/call","params":{"name":"demand","arguments":{
+        "who":agent,"cost":costs[0],"costs":costs,"limit":limits,"screened":true,"assigned_only":true,
+        "winner_only":true,"curve_only":true,"include_ids":true,"since":"start","delta":true,"save_policy":true},"_meta":{"io.github.kimjooyoon/links":true,"io.github.kimjooyoon/structuredOnly":true}}}}}),
+    )
+}
+
+#[test]
+fn seller_screen_bounds_every_option_and_never_grants_access() {
+    let mut spec = json!({"agent":"provider","budget":100,"options":[{"cost":0,"capacity":50},{"cost":17,"capacity":20},{"cost":100,"capacity":1}]});
+    let plan = opportunities(&spec).unwrap();
+    let params = &plan["_links"]["next"]["params"];
+    assert_eq!(params["name"], "demand");
+    assert_eq!(params["_meta"]["io.github.kimjooyoon/links"], true);
+    assert_eq!(params["arguments"]["limit"], json!([50, 5, 1]));
+    assert_eq!(params["arguments"]["costs"], json!([0, 17, 100]));
+    for flag in [
+        "assigned_only",
+        "screened",
+        "winner_only",
+        "delta",
+        "save_policy",
+    ] {
+        assert_eq!(params["arguments"][flag], true);
+    }
+    assert_eq!(plan["access_granted"], false);
+    for (path, bad) in [
+        ("/agent", json!("x y")),
+        ("/budget", json!(99)),
+        ("/options/0/cost", json!(-1)),
+        ("/options/0/capacity", json!(51)),
+        ("/options/0/capacity", json!(0)),
+        ("/options", json!([])),
+    ] {
+        let mut altered = spec.clone();
+        *altered.pointer_mut(path).unwrap() = bad;
+        assert!(opportunities(&altered).is_err());
+    }
+    spec["options"] = json!(vec![spec["options"][0].clone(); 256]);
+    assert!(opportunities(&spec).is_ok());
+    spec["options"].as_array_mut().unwrap().push(Value::Null);
+    assert!(opportunities(&spec).is_err());
 }
 
 fn identifier(s: &str) -> bool {
@@ -449,6 +519,11 @@ fn agent_budget_and_allocation_are_bounded() {
         split["events"],
         json!(["deposit team 500", "deposit pool 500"])
     );
+    let seal = &split["_links"]["seal"];
+    assert_eq!(seal["operation"], "init-agents");
+    assert_eq!(seal["argv_template"][4], "team");
+    assert_eq!(seal["argv_template"][6], "pool");
+    assert_eq!(split["issued"], false);
     for (name, total) in [
         ("pool", 200),
         ("a", 3),

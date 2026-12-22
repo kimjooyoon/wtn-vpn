@@ -57,6 +57,9 @@ impl Root {
 
 #[Object]
 impl Root {
+    async fn opportunities(&self) -> Field<Json<Value>> {
+        Ok(Json(points::opportunities(&self.input["seller"])?))
+    }
     async fn allocation(&self) -> Field<Json<Value>> {
         Ok(Json(points::allocation(&self.input["genesis"])?))
     }
@@ -221,7 +224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => println!(
             "{}",
-            json!({"_links":{"route_stream":{"argv":["access-market","route","--stream"],"repeat":["policy","relay _links.next unchanged","decision"],"in_flight":1,"policy":{"factor":{"default":false,"requires":"quotes.factor"},"watch":{"default":false,"requires":"quotes.since","reuse":"hold"}}},"route":{"argv":["access-market","route"],"stdin":["policy","quotes.jsonrpc"],"stdout":["quotes._links.next","buy|hold"]},"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
+            json!({"_links":{"opportunities":{"argv":["access-market","query"],"stdin":{"query":"{opportunities}","seller":{"agent":"provider","budget":100,"options":[{"cost":10,"capacity":5},{"cost":20,"capacity":10}]}}},"route_stream":{"argv":["access-market","route","--stream"],"repeat":["policy","relay _links.next unchanged","decision"],"in_flight":1,"policy":{"factor":{"default":false,"requires":"quotes.factor"},"watch":{"default":false,"requires":"quotes.since","reuse":"hold"}}},"route":{"argv":["access-market","route"],"stdin":["policy","quotes.jsonrpc"],"stdout":["quotes._links.next","buy|hold"]},"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
         ),
     }
     Ok(())
