@@ -333,6 +333,21 @@ mod tests {
         let mut log = fs::read(path)?;
         let latest = verified(&log, original.len(), &digest)?;
         assert!(latest.grants.is_empty());
+        assert_eq!(latest.revision, 2);
+        let revoked = hash(&log);
+        assert!(verified(&original, log.len(), &revoked).is_err());
+        for end in original.len() + 1..log.len() {
+            assert!(
+                verified(&log[..end], original.len(), &digest).is_err(),
+                "{end}"
+            );
+        }
+        assert!(verified(&log, log.len(), &revoked)?.grants.is_empty());
+        let observed = run(watch, 12)?;
+        assert_eq!(observed["changed"], true);
+        assert_eq!(observed["live"], false);
+        assert_eq!(observed["desired"]["revision"], 2);
+        assert_eq!(run(&observed["_links"]["watch"], 12)?["changed"], false);
         let pos = log.windows(4).rposition(|v| v == b"hire").unwrap();
         log[pos] = b'f';
         assert!(verified(&log, original.len(), &digest).is_err());
