@@ -309,9 +309,12 @@ async fn managed_utun() -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&controller)?;
     provision(&home, &controller, ep.local_addr()?, 1, true)?;
     let route = Route::new("10.243.179.1".parse()?, "10.243.179.2".parse()?)?;
+    let waiting = std::cell::Cell::new("accept");
     let exercise = async {
         for i in 0..2 {
+            waiting.set("accept");
             let tunnel = keys.accept(&ep).await?;
+            waiting.set("status up");
             while status(&path, now()?)["state"] != "up" {
                 sleep(Duration::from_millis(50)).await;
             }
@@ -320,6 +323,7 @@ async fn managed_utun() -> Result<()> {
             socket.send_to(b"denied", "10.243.179.1:4045")?;
             socket.send_to(payload.as_bytes(), "10.243.179.1:4044")?;
             let mut buf = [0u8; 1500];
+            waiting.set("datagram");
             loop {
                 let len = tunnel.recv(route, &mut buf).await?;
                 ensure!(!buf[..len].ends_with(b"denied"), "blocked port forwarded");
@@ -329,12 +333,14 @@ async fn managed_utun() -> Result<()> {
             }
             if i == 1 {
                 provision(&home, &controller, ep.local_addr()?, 2, false)?;
+                waiting.set("status denied");
                 timeout(Duration::from_secs(5), async {
                     while status(&path, now().unwrap())["state"] != "denied" {
                         sleep(Duration::from_millis(30)).await;
                     }
                 })
                 .await?;
+                waiting.set("session end");
                 ensure!(
                     timeout(Duration::from_secs(5), tunnel.recv(route, &mut buf))
                         .await?
@@ -351,7 +357,7 @@ async fn managed_utun() -> Result<()> {
     };
     tokio::select! {
         r=supervise(&home,&path)=>r,
-        result=timeout(Duration::from_secs(45),exercise)=>result?,
+        result=timeout(Duration::from_secs(45),exercise)=>result.map_err(anyhow::Error::from).and_then(|r|r).with_context(||format!("waiting for {}",waiting.get())),
     }
 }
 
