@@ -55,6 +55,7 @@ fn fees(t: &Terms) -> Vec<Coin> {
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Pending,
+    Minting { starting_balance: Uint256 },
     Issued,
     Cancelled,
     Expired,
@@ -65,6 +66,14 @@ pub struct State {
     pub terms: Terms,
     pub denom: String,
     pub phase: Phase,
+    pub receipt: Option<Receipt>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Receipt {
+    pub height: u64,
+    pub per_wallet: Uint256,
+    pub fee_uosmo: Uint256,
 }
 
 const STATE: Item<State> = Item::new("issuance");
@@ -133,6 +142,7 @@ pub fn instantiate(
             terms,
             denom: denom.clone(),
             phase: Phase::Pending,
+            receipt: None,
         },
     )?;
     Ok(Response::new()
@@ -188,7 +198,12 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, action: Action) -> St
             );
             let fees = fees(t);
             ensure!(info.funds == fees, StdError::msg("unexpected fee funds"));
-            state.phase = Phase::Issued;
+            state.phase = Phase::Minting {
+                starting_balance: deps
+                    .querier
+                    .query_balance(&env.contract.address, "uosmo")?
+                    .amount,
+            };
             STATE.save(deps.storage, &state)?;
             let sender = env.contract.address.to_string();
             let mint = |wallet: &Addr| {
@@ -226,17 +241,40 @@ pub fn reply(deps: DepsMut, env: Env, msg: Reply) -> StdResult<Response> {
         msg.id == 1 && msg.result.is_ok(),
         StdError::msg("unexpected reply")
     );
-    let t = STATE.load(deps.storage)?.terms;
-    let mut response = Response::new();
-    if !t.fee_limit.is_zero() {
-        let mut refund = deps.querier.query_balance(env.contract.address, "uosmo")?;
-        refund.amount = refund.amount.min(t.fee_limit);
-        if !refund.amount.is_zero() {
-            response = response.add_message(BankMsg::Send {
-                to_address: t.pool.into(),
-                amount: vec![refund],
-            });
-        }
+    let mut state = STATE.load(deps.storage)?;
+    let Phase::Minting { starting_balance } = state.phase else {
+        return Err(StdError::msg("no issuance in progress"));
+    };
+    let t = &state.terms;
+    let supply = deps.querier.query_supply(&state.denom)?;
+    ensure!(
+        supply.denom == state.denom && supply.amount == Uint256::from(t.supply),
+        StdError::msg("issuance supply mismatch")
+    );
+    let per_wallet = Uint256::from(t.supply / 2);
+    for wallet in [&t.team, &t.pool] {
+        let paid = deps.querier.query_balance(wallet, &state.denom)?;
+        ensure!(
+            paid.denom == state.denom && paid.amount == per_wallet,
+            StdError::msg("issuance split mismatch")
+        );
+    }
+    let mut refund = deps.querier.query_balance(env.contract.address, "uosmo")?;
+    let fee_uosmo = starting_balance.checked_sub(refund.amount)?;
+    refund.amount = t.fee_limit.checked_sub(fee_uosmo)?;
+    state.phase = Phase::Issued;
+    state.receipt = Some(Receipt {
+        height: env.block.height,
+        per_wallet,
+        fee_uosmo,
+    });
+    STATE.save(deps.storage, &state)?;
+    let mut response = Response::new().add_attribute("fee_uosmo", fee_uosmo.to_string());
+    if !refund.amount.is_zero() {
+        response = response.add_message(BankMsg::Send {
+            to_address: state.terms.pool.into(),
+            amount: vec![refund],
+        });
     }
     Ok(response)
 }

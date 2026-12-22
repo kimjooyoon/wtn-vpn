@@ -6,8 +6,12 @@ use cw_multi_test::{
 };
 use serde::de::DeserializeOwned;
 
+#[derive(Default)]
 struct Factory {
     reject_pool: bool,
+    fee: u128,
+    misdirect: bool,
+    extra: u128,
 }
 impl Stargate for Factory {
     fn execute_any<
@@ -31,6 +35,18 @@ impl Stargate for Factory {
                 assert_eq!(create.subdenom, "wtn");
                 assert!(storage.get(key).is_none());
                 storage.set(key, b"created");
+                if self.fee > 0 {
+                    router.execute(
+                        api,
+                        storage,
+                        block,
+                        sender,
+                        BankMsg::Burn {
+                            amount: vec![coin(self.fee, "uosmo")],
+                        }
+                        .into(),
+                    )?;
+                }
                 Ok(AppResponse::default())
             }
             MINT => {
@@ -42,12 +58,27 @@ impl Stargate for Factory {
                     return Err(StdError::msg("pool unavailable"));
                 }
                 storage.set(key, b"minted");
+                if self.extra != 0 && previous == b"minted" {
+                    router.sudo(
+                        api,
+                        storage,
+                        block,
+                        SudoMsg::Bank(BankSudo::Mint {
+                            to_address: sender.to_string(),
+                            amount: vec![coin(self.extra, &denom)],
+                        }),
+                    )?;
+                }
                 router.sudo(
                     api,
                     storage,
                     block,
                     SudoMsg::Bank(BankSudo::Mint {
-                        to_address: mint.recipient,
+                        to_address: if self.misdirect && previous == b"minted" {
+                            sender.into()
+                        } else {
+                            mint.recipient
+                        },
                         amount: vec![coin(mint.amount.amount.parse::<u128>().unwrap(), denom)],
                     }),
                 )
@@ -61,7 +92,10 @@ impl Stargate for Factory {
 fn authenticated_issue_rolls_back_or_settles_native_escrow() {
     for reject_pool in [true, false] {
         let mut app = AppBuilder::new()
-            .with_stargate(Factory { reject_pool })
+            .with_stargate(Factory {
+                reject_pool,
+                ..Factory::default()
+            })
             .build(|r, api, s| {
                 for role in ["team", "pool", "other"] {
                     r.bank
@@ -169,6 +203,7 @@ fn authenticated_issue_rolls_back_or_settles_native_escrow() {
         if reject_pool {
             assert!(result.is_err());
             assert_eq!(state.phase, Phase::Pending);
+            assert!(state.receipt.is_none());
             continue;
         }
         result.unwrap();
@@ -179,7 +214,7 @@ fn authenticated_issue_rolls_back_or_settles_native_escrow() {
             .unwrap()
             .is_none());
         assert!(app
-            .execute_contract(pool.clone(), issuer, &next.msg, &next.funds)
+            .execute_contract(pool.clone(), issuer.clone(), &next.msg, &next.funds)
             .is_err());
         let id = app.store_code(Box::new(ContractWrapper::new(
             escrow::execute,
@@ -220,7 +255,20 @@ fn authenticated_issue_rolls_back_or_settles_native_escrow() {
                 coin(amount, &state.denom)
             );
         }
+        let height = app.block_info().height;
         app.update_block(|b| b.height = terms.expires_height);
+        let settled: State = app
+            .wrap()
+            .query_wasm_smart(&issuer, &Query::State {})
+            .unwrap();
+        assert_eq!(
+            settled.receipt,
+            Some(Receipt {
+                height,
+                per_wallet: 1000u64.into(),
+                fee_uosmo: Uint256::zero()
+            })
+        );
         assert!(app
             .execute_contract(pool, expired.clone(), &next.msg, &next.funds)
             .is_err());
@@ -231,5 +279,117 @@ fn authenticated_issue_rolls_back_or_settles_native_escrow() {
                 .phase,
             Phase::Expired
         );
+    }
+}
+
+#[test]
+fn receipt_requires_exact_supply_split_and_bounded_fee() {
+    for (factory, success) in [
+        (
+            Factory {
+                misdirect: true,
+                ..Factory::default()
+            },
+            false,
+        ),
+        (
+            Factory {
+                extra: 1,
+                ..Factory::default()
+            },
+            false,
+        ),
+        (
+            Factory {
+                fee: 6,
+                ..Factory::default()
+            },
+            false,
+        ),
+        (
+            Factory {
+                fee: 5,
+                ..Factory::default()
+            },
+            true,
+        ),
+        (
+            Factory {
+                fee: 2,
+                ..Factory::default()
+            },
+            true,
+        ),
+    ] {
+        let fee = factory.fee;
+        let mut app = AppBuilder::new().with_stargate(factory).build(|r, api, s| {
+            for role in ["pool", "donor"] {
+                r.bank
+                    .init_balance(s, &api.addr_make(role), vec![coin(10, "uosmo")])
+                    .unwrap();
+            }
+        });
+        let [team, pool, donor] = ["team", "pool", "donor"].map(|name| app.api().addr_make(name));
+        let code = app.store_code(Box::new(
+            ContractWrapper::new(execute, instantiate, query).with_reply(reply),
+        ));
+        let terms = Terms {
+            chain_id: app.block_info().chain_id,
+            team: team.clone(),
+            pool: pool.clone(),
+            supply: 2,
+            expires_height: app.block_info().height + 1,
+            fee_limit: 5u64.into(),
+        };
+        let issuer = app
+            .instantiate_contract(code, team.clone(), &terms, &[], "issuer", None)
+            .unwrap();
+        app.send_tokens(donor, issuer.clone(), &[coin(7, "uosmo")])
+            .unwrap();
+        let result = app.execute_contract(
+            pool.clone(),
+            issuer.clone(),
+            &Action::Issue(terms),
+            &[coin(5, "uosmo")],
+        );
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        let state: State = app
+            .wrap()
+            .query_wasm_smart(&issuer, &Query::State {})
+            .unwrap();
+        assert_eq!(
+            state.phase,
+            if success {
+                Phase::Issued
+            } else {
+                Phase::Pending
+            }
+        );
+        assert_eq!(
+            state.receipt,
+            success.then(|| Receipt {
+                height: app.block_info().height,
+                per_wallet: 1u64.into(),
+                fee_uosmo: fee.into()
+            })
+        );
+        assert_eq!(
+            app.wrap().query_balance(&issuer, "uosmo").unwrap(),
+            coin(7, "uosmo")
+        );
+        assert_eq!(
+            app.wrap().query_balance(&pool, "uosmo").unwrap(),
+            coin(if success { 10 - fee } else { 10 }, "uosmo")
+        );
+        assert_eq!(
+            app.wrap().query_supply(&state.denom).unwrap(),
+            coin(if success { 2 } else { 0 }, &state.denom)
+        );
+        for wallet in [&team, &pool] {
+            assert_eq!(
+                app.wrap().query_balance(wallet, &state.denom).unwrap(),
+                coin(u128::from(success), &state.denom)
+            );
+        }
     }
 }
