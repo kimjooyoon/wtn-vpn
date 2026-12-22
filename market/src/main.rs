@@ -221,7 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => println!(
             "{}",
-            json!({"_links":{"route_stream":{"argv":["access-market","route","--stream"],"repeat":["policy","relay _links.next unchanged","decision"],"in_flight":1},"route":{"argv":["access-market","route"],"stdin":["policy","quotes.jsonrpc"],"stdout":["quotes._links.next","buy|hold"]},"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
+            json!({"_links":{"route_stream":{"argv":["access-market","route","--stream"],"repeat":["policy","relay _links.next unchanged","decision"],"in_flight":1,"policy":{"watch":{"default":false,"requires":"quotes.since","reuse":"hold"}}},"route":{"argv":["access-market","route"],"stdin":["policy","quotes.jsonrpc"],"stdout":["quotes._links.next","buy|hold"]},"schema":{"argv":["access-market","schema"]},"tasks":{"argv":["access-market","query"],"stdin":{"query":"{tasks{id operation requires uses}}"}}}})
         ),
     }
     Ok(())

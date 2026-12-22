@@ -264,9 +264,12 @@ struct Call<'a> {
 
 #[derive(Deserialize)]
 struct Page<'a> {
-    #[serde(borrow, deserialize_with = "page_entries")]
+    #[serde(default)]
+    unchanged: bool,
+    revision: Option<String>,
+    #[serde(default, borrow, deserialize_with = "page_entries")]
     items: Vec<Item<'a>>,
-    #[serde(deserialize_with = "page_entries")]
+    #[serde(default, deserialize_with = "page_entries")]
     positions: Vec<u8>,
 }
 
@@ -294,6 +297,7 @@ pub fn exchange(
         Ok(n > 0)
     };
     let mut sequence = 0u64;
+    let mut hold: Option<([u8; 32], String)> = None;
     loop {
         if !read(65536, &mut frame)? {
             return if stream {
@@ -302,9 +306,18 @@ pub fn exchange(
                 Err("missing policy".into())
             };
         }
-        let policy = serde_json::from_slice(&frame)?;
+        let policy: Value = serde_json::from_slice(&frame)?;
+        let watch = stream && policy["watch"] == true;
+        let key = watch.then(|| <[u8; 32]>::from(Sha256::digest(&frame)));
         let mut request = decide(&policy, None)?;
         let next = &mut request["_links"]["next"];
+        if let Some(key) = key {
+            let since = hold
+                .as_ref()
+                .filter(|(old, _)| *old == key)
+                .map_or("start", |(_, token)| token.as_str());
+            next["params"]["arguments"]["since"] = since.into();
+        }
         if stream {
             sequence = sequence.checked_add(1).ok_or("route sequence exhausted")?;
             next["jsonrpc"] = "2.0".into();
@@ -323,7 +336,18 @@ pub fn exchange(
         if stream && reply.id != request["_links"]["next"]["id"] {
             return Err("unexpected WTN reply ID".into());
         }
+        let revision = reply.result.page.revision.as_deref();
+        if watch
+            && !revision.is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("expected quote revision".into());
+        }
+        let token = key.zip(reply.result.page.revision.clone());
         let decision = answer(&policy, &request, reply)?;
+        hold = token.filter(|_| decision["decision"] == "hold");
+        if hold.is_some() && frame.capacity() > 65536 {
+            frame = Vec::new();
+        }
         writeln!(output, "{decision}")?;
         output.flush()?;
         if !stream {
@@ -340,6 +364,18 @@ fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
         return Err("expected successful MCP response".into());
     }
     let page = reply.result.page;
+    if page.unchanged {
+        let since = &request["_links"]["next"]["params"]["arguments"]["since"];
+        if !page.items.is_empty()
+            || !page.positions.is_empty()
+            || !since
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && Some(s) == page.revision.as_deref())
+        {
+            return Err("unexpected unchanged reply".into());
+        }
+        return decide(policy, Some(&[]));
+    }
     let ids = request["_links"]["next"]["params"]["arguments"]["needs"]
         .as_array()
         .unwrap();
@@ -617,4 +653,54 @@ fn stream_rechecks_each_policy_and_stops_on_stale_or_missing_replies() {
         assert!(bytes.starts_with(&out));
         assert_eq!(std::str::from_utf8(&bytes).unwrap().lines().count(), 15);
     }
+}
+
+#[test]
+fn watch_only_repeats_a_hold_for_the_same_policy_and_revision() {
+    let policy = json!({"watch":true,"agent":"a","sellers":["b"],"values":{"n":40},"budget":20,"reserve":10,"max_stake":10});
+    let rev = "a".repeat(64);
+    let full = json!({"revision":rev,"items":[{"id":"n","error":"no product"}],"positions":[0]});
+    let same = json!({"revision":rev,"unchanged":true});
+    let run = |rounds: &[(&Value, &Value)]| {
+        let mut input = String::new();
+        for (i, (p, q)) in rounds.iter().enumerate() {
+            let reply = json!({"jsonrpc":"2.0","id":format!("wtn-route-{}",i+1),"result":{"structuredContent":q}});
+            input += &format!("{p}\n{reply}\n");
+        }
+        let mut output = Vec::new();
+        exchange(input.as_bytes(), &mut output, true)?;
+        Ok::<_, async_graphql::Error>(
+            std::str::from_utf8(&output)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str::<Value>(s).unwrap())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let first = (&policy, &full);
+    let poll = (&policy, &same);
+    let mut changed = policy.clone();
+    changed["budget"] = 19.into();
+    let rows = run(&[first, poll, poll, (&changed, &full)]).unwrap();
+    for (i, pair) in rows.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(
+            pair[0]["_links"]["next"]["params"]["arguments"]["since"],
+            if i == 0 || i == 3 { "start" } else { &rev }
+        );
+        assert_eq!(pair[1]["decision"], "hold");
+    }
+    assert!(run(&[poll]).is_err());
+    assert!(run(&[first, (&changed, &same)]).is_err());
+    for bad in [
+        json!({"unchanged":true,"revision":"b".repeat(64)}),
+        json!({"unchanged":true,"revision":rev,"positions":[0]}),
+        json!({"unchanged":true}),
+        json!({"revision":rev}),
+    ] {
+        assert!(run(&[first, (&policy, &bad)]).is_err());
+    }
+    let mut buy = full.clone();
+    buy["items"][0] = json!({"need":"n","payer":"a","shortfall":0,"warnings":[],"refused":null,"balance":30,"cost":10,"stake":10,"offers":["offer n.x a 10 b"],"spend":{"free":0,"earned":10},"quote_id":"9d19bf8480cdcb3d7424a99429f95f15d9a8e9688056749215c4bfe6c064a953"});
+    assert_eq!(run(&[(&policy, &buy)]).unwrap()[1]["decision"], "buy");
+    assert!(run(&[(&policy, &buy), poll]).is_err());
 }
