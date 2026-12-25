@@ -42,8 +42,7 @@ jobs:
               [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
               curl --proto '=https' --retry 3 -fsS "https://raw.githubusercontent.com/kimjooyoon/$repo/$rev/Cargo.lock" -o "$repo.lock"
             fi
-            echo "::group::$repo@$rev"
+            echo "$repo@$rev"
             cargo audit --no-fetch --deny warnings --file "$repo.lock" || failed=1
-            echo "::endgroup::"
           done
           exit "$failed"
