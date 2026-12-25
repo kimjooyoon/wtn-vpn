@@ -3,11 +3,14 @@ on:
   schedule:
     - cron: '31 2 * * *'
   push:
-    branches: [main]
+    branches: [main, 'work/**']
   pull_request:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   audit:
     runs-on: ubuntu-latest
@@ -24,25 +27,26 @@ jobs:
           cp "$GITHUB_WORKSPACE"/contract/build/package{,-lock}.json wasm-deps/
           cd wasm-deps
           npm audit --ignore-scripts --registry=https://registry.npmjs.org
-      - name: Check all WTN lockfiles against one RustSec revision
-        if: success() || failure()
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          cargo install --locked --version 0.23.0 cargo-audit
-          cargo audit update-db
-          git -C "$HOME/.cargo/advisory-db" rev-parse HEAD
-          failed=0
-          for repo in wtn-vpn wtn needs deals lines formal wtn-mdm; do
-            if [[ "$repo" == wtn-vpn ]]; then
-              rev="$GITHUB_SHA"
-              cp "$GITHUB_WORKSPACE/Cargo.lock" "$repo.lock"
-            else
-              rev=$(git ls-remote --exit-code "https://github.com/kimjooyoon/$repo.git" refs/heads/main | cut -f1)
-              [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-              curl --proto '=https' --retry 3 -fsS "https://raw.githubusercontent.com/kimjooyoon/$repo/$rev/Cargo.lock" -o "$repo.lock"
-            fi
-            echo "$repo@$rev"
-            cargo audit --no-fetch --deny warnings --file "$repo.lock" || failed=1
-          done
-          exit "$failed"
+      # Check all WTN lockfiles against one RustSec revision
+      - if: success() || failure()
+        uses: kimjooyoon/formal@510a12491e3df9f4783157e6e89fab620e09f3d0
+        with:
+          install: cargo-audit@0.23.0
+          run: |
+            cd "$RUNNER_TEMP"
+            cargo audit update-db
+            git -C "$HOME/.cargo/advisory-db" rev-parse HEAD
+            failed=0
+            for repo in wtn-vpn wtn needs deals lines formal wtn-mdm; do
+              if [[ "$repo" == wtn-vpn ]]; then
+                rev="$GITHUB_SHA"
+                cp "$GITHUB_WORKSPACE/Cargo.lock" "$repo.lock"
+              else
+                rev=$(git ls-remote --exit-code "https://github.com/kimjooyoon/$repo.git" refs/heads/main | cut -f1)
+                [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+                curl --proto '=https' --retry 3 -fsS "https://raw.githubusercontent.com/kimjooyoon/$repo/$rev/Cargo.lock" -o "$repo.lock"
+              fi
+              echo "$repo@$rev"
+              cargo audit --no-fetch --deny warnings --file "$repo.lock" || failed=1
+            done
+            exit "$failed"
