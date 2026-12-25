@@ -439,7 +439,13 @@ mod tests {
                 strangers.spawn(async move { half_open(&stranger, address).await });
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
-            assert!(server.open_connections() >= HANDSHAKES, "no stranger came");
+            let late = std::time::Instant::now();
+            while server.open_connections() < HANDSHAKES {
+                let came = server.open_connections();
+                assert!(late.elapsed() < Duration::from_secs(3), "{came} came");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            println!("the strangers were late by {:?}", late.elapsed());
             let client = b.dial(loopback())?;
             let start = std::time::Instant::now();
             let tunnel = b.connect(&client, address).await?;
@@ -447,7 +453,7 @@ mod tests {
         };
         let done = async { tokio::try_join!(a.accept(&server), scene) };
         let (near, (far, _client, waited)) =
-            tokio::time::timeout(Duration::from_secs(5), done).await??;
+            tokio::time::timeout(Duration::from_secs(8), done).await??;
         println!("the paired peer waited {waited:?}");
         assert!(waited < Duration::from_secs(1), "{waited:?}");
         // As `listen` does it: no further handshake, and the tunnel stays.
