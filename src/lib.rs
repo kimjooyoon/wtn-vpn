@@ -87,11 +87,11 @@ impl Credentials {
         let file = fs::symlink_metadata(&path)?;
         ensure!(
             file.is_file() && file.permissions().mode() & 0o077 == 0,
-            "private.key requires owner-only access"
+            "private_key_requires_owner_only_access"
         );
         let cert = CertificateDer::from(fs::read(dir.join("public.der"))?);
         let peer = CertificateDer::from(fs::read(peer)?);
-        ensure!(cert != peer, "peer must have its own identity");
+        ensure!(cert != peer, "peer_must_have_its_own_identity");
         Ok(Self {
             cert,
             peer,
@@ -144,7 +144,7 @@ impl Credentials {
         loop {
             tokio::select! {
                 incoming = ep.accept() => {
-                    let incoming = incoming.context("listener closed")?;
+                    let incoming = incoming.context("listener_closed")?;
                     // Nothing is kept for an address until it has answered.
                     if !incoming.remote_address_validated() {
                         let _ = incoming.retry();
@@ -173,14 +173,14 @@ impl Credentials {
         let chain = c
             .peer_identity()
             .and_then(|p| p.downcast::<Vec<CertificateDer<'static>>>().ok())
-            .context("missing certificate")?;
+            .context("missing_certificate")?;
         ensure!(
             chain.first() == Some(&self.peer),
-            "certificate pin mismatch"
+            "certificate_pin_mismatch"
         );
         ensure!(
             c.max_datagram_size().is_some_and(|n| n >= usize::from(MTU)),
-            "path MTU too small"
+            "path_mtu_too_small"
         );
         Ok(Tunnel(c))
     }
@@ -197,7 +197,7 @@ impl Route {
         let b = u32::from(peer);
         ensure!(
             local.is_private() && a ^ b == 3 && matches!(a & 3, 1 | 2),
-            "use the two host addresses of one private /30"
+            "use_the_two_host_addresses_of_one_private_30"
         );
         Ok(Self { local, peer })
     }
@@ -241,7 +241,7 @@ impl Tunnel {
         loop {
             let packet = self.0.read_datagram().await?;
             if route.reverse().allows(&packet) {
-                ensure!(buf.len() >= packet.len(), "receive buffer too small");
+                ensure!(buf.len() >= packet.len(), "receive_buffer_too_small");
                 buf[..packet.len()].copy_from_slice(&packet);
                 return Ok(packet.len());
             }
@@ -261,7 +261,7 @@ impl Tunnel {
         loop {
             tokio::select! {
                 n=dev.recv(&mut tx)=>{ let packet=&tx[..n?];if route.allows(packet)&&allow(packet,true){self.0.send_datagram(packet.to_vec().into())?;} }
-                n=self.recv(route,&mut rx)=>{let n=n?;if !allow(&rx[..n],false){continue;}ensure!(dev.send(&rx[..n]).await?==n,"short TUN write");}
+                n=self.recv(route,&mut rx)=>{let n=n?;if !allow(&rx[..n],false){continue;}ensure!(dev.send(&rx[..n]).await?==n,"short_tun_write");}
             }
         }
     }

@@ -46,22 +46,22 @@ impl Policy {
     fn check(&self, previous: Option<&Self>) -> Result<()> {
         ensure!(
             label(&self.organization) && label(&self.reason),
-            "invalid scope or reason"
+            "invalid_scope_or_reason"
         );
         ensure!(
             self.revision == previous.map_or(1, |p| p.revision.saturating_add(1))
                 && previous.is_none_or(
                     |p| p.organization == self.organization && p.issued_at <= self.issued_at
                 ),
-            "revision or organization mismatch"
+            "revision_or_organization_mismatch"
         );
         ensure!(
             self.expires_at > self.issued_at && self.expires_at - self.issued_at <= 86400,
-            "lease outside 24h"
+            "lease_outside_24h"
         );
         ensure!(
             (1..=512).contains(&self.attempt_limit) && self.grants.len() <= 256,
-            "operating budget exceeded"
+            "operating_budget_exceeded"
         );
         let mut devices = BTreeSet::new();
         let mut networks = BTreeSet::new();
@@ -72,24 +72,24 @@ impl Policy {
                     && pin(&g.device)
                     && pin(&g.peer_sha256)
                     && g.device != g.peer_sha256,
-                "invalid identity"
+                "invalid_identity"
             );
             ensure!(
                 devices.insert(&g.device)
                     && networks.insert(u32::from(g.local) >> 2)
                     && peers.insert(&g.peer_sha256),
-                "duplicate identity, peer or subnet"
+                "duplicate_identity_peer_or_subnet"
             );
             Route::new(g.local, g.remote)?;
             let ip = g.endpoint.ip().to_canonical();
             ensure!(
                 g.endpoint.port() != 0 && !ip.is_unspecified() && !ip.is_multicast(),
-                "invalid endpoint"
+                "invalid_endpoint"
             );
             if let std::net::IpAddr::V4(addr) = ip {
                 ensure!(
                     u32::from(addr) >> 2 != u32::from(g.local) >> 2 && !addr.is_broadcast(),
-                    "endpoint overlaps tunnel"
+                    "endpoint_overlaps_tunnel"
                 );
             }
             ensure!(
@@ -97,10 +97,10 @@ impl Policy {
                     && [&g.tcp, &g.udp]
                         .iter()
                         .all(|v| !v.contains(&0) && v.windows(2).all(|w| w[0] < w[1])),
-                "expected sorted unique service ports"
+                "expected_sorted_unique_service_ports"
             );
         }
-        ensure!(devices.is_disjoint(&peers), "conflicting roles");
+        ensure!(devices.is_disjoint(&peers), "conflicting_roles");
         Ok(())
     }
     pub fn live(&self, now: u64) -> bool {
@@ -116,7 +116,7 @@ impl History {
     fn next(&self, line: &str) -> Result<Policy> {
         let p: Policy = serde_json::from_str(
             line.strip_prefix("wtn-vpn/v1 ")
-                .context("unexpected record")?,
+                .context("unexpected_record")?,
         )?;
         p.check(self.head.as_ref())?;
         Ok(p)
@@ -141,7 +141,7 @@ impl Document for History {
     }
 }
 fn store(file: &Path, keys: &Path) -> Result<Store<History>> {
-    Ok(Store::with_keys(file.to_str().context("non UTF8 path")?, keys.to_owned()).with_sync())
+    Ok(Store::with_keys(file.to_str().context("non_utf8_path")?, keys.to_owned()).with_sync())
 }
 pub fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
@@ -149,7 +149,7 @@ pub fn hash(data: &[u8]) -> String {
 fn records(bytes: &[u8]) -> Result<()> {
     ensure!(
         bytes.len() <= MAX && bytes.ends_with(b"\n"),
-        "incomplete or oversized policy log"
+        "incomplete_or_oversized_policy_log"
     );
     let mut lines = std::str::from_utf8(bytes)?.lines();
     ensure!(
@@ -157,7 +157,7 @@ fn records(bytes: &[u8]) -> Result<()> {
             .next()
             .is_some_and(|l| l.starts_with("key controller "))
             && lines.all(|l| l.starts_with("wtn-vpn/v1 ")),
-        "unexpected authority or record"
+        "unexpected_authority_or_record"
     );
     Ok(())
 }
@@ -168,7 +168,7 @@ pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<Policy> {
             && bytes
                 .get(..length)
                 .is_some_and(|b| b.ends_with(b"\n") && hash(b) == digest),
-        "policy rollback or wrong authority"
+        "policy_rollback_or_wrong_authority"
     );
     records(bytes)?;
     let mut snapshot = tempfile::NamedTempFile::new()?;
@@ -178,7 +178,7 @@ pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<Policy> {
         .map_err(anyhow::Error::msg)?
         .head
         .clone()
-        .context("no active revision")
+        .context("no_active_revision")
 }
 
 #[derive(Deserialize)]
@@ -198,7 +198,7 @@ pub fn discover() -> Value {
 pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     let mut data = Vec::new();
     input.take(262145).read_to_end(&mut data)?;
-    ensure!(data.len() <= 262144, "oversized input");
+    ensure!(data.len() <= 262144, "oversized_input");
     let req: Request = serde_json::from_slice(&data)?;
     if req.op == "discover" {
         return Ok(discover());
@@ -206,14 +206,14 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     let m = fs::symlink_metadata(dir)?;
     ensure!(
         m.is_dir() && m.permissions().mode() & 0o077 == 0,
-        "private controller directory required"
+        "private_controller_directory_required"
     );
     let lock = fs::File::open(dir)?;
     lock.lock()?;
     let path = dir.join("policy.lines");
     let mut log = store(&path, &dir.join("keys"))?;
     let (current, base) = if path.try_exists()? {
-        ensure!(fs::metadata(&path)?.len() <= MAX as u64, "log limit");
+        ensure!(fs::metadata(&path)?.len() <= MAX as u64, "log_limit");
         records(&fs::read(&path)?)?;
         let (doc, base) = log.read_versioned().map_err(anyhow::Error::msg)?;
         (doc.head.clone(), base)
@@ -235,10 +235,10 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     }
     ensure!(
         matches!(req.op.as_str(), "apply" | "recover" | "plan"),
-        "unknown operation"
+        "unknown_operation"
     );
-    let desired = req.desired.context("missing desired")?;
-    ensure!(desired.live(now), "expired or future policy");
+    let desired = req.desired.context("missing_desired")?;
+    ensure!(desired.live(now), "expired_or_future_policy");
     let unchanged = current.as_ref() == Some(&desired);
     if !unchanged {
         desired.check(current.as_ref())?;
@@ -256,19 +256,19 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
             json!({"changed":!unchanged,"plan":plan,"_links":{"next":{"op":op,"plan":plan,"desired":desired},"watch":watch}}),
         );
     }
-    ensure!(req.op == op, "wrong operation");
+    ensure!(req.op == op, "wrong_operation");
     if !unchanged {
-        ensure!(req.plan.as_deref() == Some(&plan), "plan changed");
+        ensure!(req.plan.as_deref() == Some(&plan), "plan_changed");
         let size = if path.try_exists()? {
             fs::metadata(&path)?.len()
         } else {
             0
         };
-        ensure!(size + line.len() as u64 + 512 <= MAX as u64, "log limit");
+        ensure!(size + line.len() as u64 + 512 <= MAX as u64, "log_limit");
         let rev = if base.is_empty() {
             ensure!(
                 log.key("controller").map_err(anyhow::Error::msg)?.1,
-                "controller missing"
+                "controller_missing"
             );
             log.read_versioned().map_err(anyhow::Error::msg)?.1
         } else {

@@ -60,7 +60,7 @@ fn get(token: &str, path: &str) -> Result<Value> {
     sent?;
     ensure!(
         response.status.success(),
-        "Graph unavailable; issuance denied"
+        "graph_unavailable_issuance_denied"
     );
     Ok(serde_json::from_slice(&response.stdout)?)
 }
@@ -72,13 +72,13 @@ fn authorize(
 ) -> Result<()> {
     ensure!(
         dir.organization == p.organization && p.expires_at.saturating_sub(p.issued_at) <= 300,
-        "Graph requires matching organization and lease <=300s"
+        "graph_requires_matching_organization_and_lease_of_300s_at_most"
     );
     for g in &p.grants {
-        let b = dir.devices.get(&g.device).context("unbound certificate")?;
+        let b = dir.devices.get(&g.device).context("unbound_certificate")?;
         ensure!(
             guid(&b.device_id) && guid(&b.user_id) && b.department == g.department,
-            "invalid device binding"
+            "invalid_device_binding"
         );
         let device = fetch(&format!(
             "deviceManagement/managedDevices/{}?$select=id,userId,operatingSystem,complianceState,managementState",
@@ -92,7 +92,7 @@ fn authorize(
                     .is_some_and(|s| s.eq_ignore_ascii_case("macos"))
                 && device["complianceState"] == "compliant"
                 && device["managementState"] == "managed",
-            "Intune denied"
+            "intune_denied"
         );
         let user = fetch(&format!(
             "users/{}?$select=id,accountEnabled,department",
@@ -102,7 +102,7 @@ fn authorize(
             user["id"] == b.user_id
                 && user["accountEnabled"] == true
                 && user["department"] == g.department,
-            "Entra denied"
+            "entra_denied"
         );
     }
     Ok(())
@@ -124,7 +124,7 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
         let m = fs::symlink_metadata(path)?;
         ensure!(
             m.is_file() && m.len() <= max && m.permissions().mode() & 0o077 == 0,
-            "expected private Graph configuration"
+            "expected_private_graph_configuration"
         );
         Ok(fs::read_to_string(path)?)
     };
@@ -133,19 +133,19 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         ensure!(
             p.organization == dir.organization && p.live(now) && p.expires_at - p.issued_at <= 300,
-            "MDM scope or lifetime"
+            "mdm_scope_or_lifetime"
         );
         let folder = root.join("mdm");
         let meta = fs::symlink_metadata(&folder)?;
         ensure!(
             meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
-            "private MDM state required"
+            "private_mdm_state_required"
         );
         let path = folder.join("mdm.db");
         let meta = fs::symlink_metadata(&path)?;
         ensure!(
             meta.is_file() && meta.permissions().mode() & 0o077 == 0,
-            "private MDM database required"
+            "private_mdm_database_required"
         );
         let mut db = rusqlite::Connection::open_with_flags(
             path,
@@ -156,10 +156,10 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
             tx.query_row("SELECT org,dept FROM scope WHERE id=1", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
-        ensure!(org == dir.organization, "MDM organization mismatch");
+        ensure!(org == dir.organization, "mdm_organization_mismatch");
         let mut seen = std::collections::BTreeSet::new();
         for g in &p.grants {
-            let b = dir.devices.get(&g.device).context("unbound VPN identity")?;
+            let b = dir.devices.get(&g.device).context("unbound_vpn_identity")?;
             ensure!(
                 b.department == g.department
                     && dept == g.department
@@ -167,7 +167,7 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
                     && b.device_id.len() == 64
                     && b.device_id.bytes().all(|c| c.is_ascii_hexdigit())
                     && seen.insert(&b.device_id),
-                "MDM binding mismatch"
+                "mdm_binding_mismatch"
             );
             let body: Vec<u8> = tx.query_row(
                 "SELECT body FROM devices WHERE pin=? AND length(body)<=16777216",
@@ -180,7 +180,7 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
                     && ["expires", "posture_until"]
                         .iter()
                         .all(|k| d[*k].as_u64().is_some_and(|t| t >= p.expires_at)),
-                "fresh WTN MDM security report required"
+                "fresh_wtn_mdm_security_report_required"
             );
         }
         return Ok(());
@@ -189,19 +189,19 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
     let token = raw.trim();
     ensure!(
         !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        "invalid Graph credential"
+        "invalid_graph_credential"
     );
     let start = Instant::now();
     authorize(&dir, p, |path| {
         ensure!(
             start.elapsed() < Duration::from_secs(60),
-            "Graph evaluation timeout"
+            "graph_evaluation_timeout"
         );
         get(token, path)
     })?;
     ensure!(
         p.live(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
-        "expired during evaluation"
+        "expired_during_evaluation"
     );
     Ok(())
 }

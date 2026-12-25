@@ -6,7 +6,17 @@ fn run(command: &mut Command) -> io::Result<()> {
     }
     Ok(())
 }
-fn main() -> io::Result<()> {
+fn main() -> std::process::ExitCode {
+    let Err(error) = package() else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    eprintln!(
+        r#"{{"error":"not_packaged","said":{:?}}}"#,
+        error.to_string()
+    );
+    std::process::ExitCode::FAILURE
+}
+fn package() -> io::Result<()> {
     fs::create_dir_all("target/wasm-tools")?;
     for file in ["package.json", "package-lock.json"] {
         fs::copy(

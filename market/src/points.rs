@@ -9,15 +9,15 @@ fn account(value: &Value) -> Result<&str> {
         .filter(|s| {
             (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
-        .ok_or_else(|| "invalid agent account".into())
+        .ok_or_else(|| "invalid_agent_account".into())
 }
 
 pub fn allocation(spec: &Value) -> Result<Value> {
     let team = account(&spec["team"])?;
     let pool = account(&spec["pool"])?;
-    let total = spec["supply"].as_u64().ok_or("integer supply required")?;
+    let total = spec["supply"].as_u64().ok_or("integer_supply_required")?;
     if team == pool || !(2..=2_000_000_000).contains(&total) || !total.is_multiple_of(2) {
-        return Err("distinct accounts and even supply required".into());
+        return Err("distinct_accounts_and_even_supply_required".into());
     }
     let half = total / 2;
     Ok(
@@ -29,25 +29,25 @@ pub fn allocation(spec: &Value) -> Result<Value> {
 
 pub fn opportunities(spec: &Value) -> Result<Value> {
     let agent = account(&spec["agent"])?;
-    let budget = spec["budget"].as_u64().ok_or("point budget required")?;
+    let budget = spec["budget"].as_u64().ok_or("point_budget_required")?;
     let options = spec["options"]
         .as_array()
         .filter(|a| (1..=256).contains(&a.len()))
-        .ok_or("expected 1-256 options")?;
+        .ok_or("expected_1_to_256_options")?;
     let mut costs = Vec::with_capacity(options.len());
     let mut limits = Vec::with_capacity(options.len());
     for option in options {
         let cost = option["cost"]
             .as_u64()
             .filter(|&n| n <= 256_000_000_000)
-            .ok_or("invalid group cost")?;
+            .ok_or("invalid_group_cost")?;
         let capacity = option["capacity"]
             .as_u64()
             .filter(|n| (1..=50).contains(n))
-            .ok_or("invalid capacity")?;
+            .ok_or("invalid_capacity")?;
         let limit = capacity.min(budget.checked_div(cost).unwrap_or(capacity));
         if limit == 0 {
-            return Err("option exceeds point budget".into());
+            return Err("option_exceeds_point_budget".into());
         }
         costs.push(cost);
         limits.push(limit);
@@ -189,34 +189,34 @@ fn rows(quotes: &Value) -> Result<&[Value]> {
         return if items.len() <= 256 {
             Ok(items)
         } else {
-            Err("expected up to 256 WTN quotes".into())
+            Err("expected_up_to_256_wtn_quotes".into())
         };
     }
     if quotes.get("error").is_some() || quotes.get("isError").is_some_and(|v| v != false) {
-        return Err("failed WTN result".into());
+        return Err("failed_wtn_result".into());
     }
     let page = quotes.get("structuredContent").unwrap_or(quotes);
     let items = page["items"]
         .as_array()
         .filter(|a| (1..=64).contains(&a.len()))
-        .ok_or("expected WTN quote page")?;
+        .ok_or("expected_wtn_quote_page")?;
     if let Some(positions) = page.get("positions") {
         let indices = positions
             .as_array()
             .filter(|a| a.len() <= 64)
-            .ok_or("invalid quote positions")?;
+            .ok_or("invalid_quote_positions")?;
         let mut seen = 0;
         for index in indices {
             let i = index
                 .as_u64()
                 .filter(|&i| i <= seen)
-                .ok_or("invalid quote order")?;
+                .ok_or("invalid_quote_order")?;
             if i == seen {
                 seen += 1;
             }
         }
         if seen != items.len() as u64 {
-            return Err("incomplete quote positions".into());
+            return Err("incomplete_quote_positions".into());
         }
     }
     Ok(items)
@@ -229,23 +229,23 @@ pub fn route(policy: &Value, quotes: &Value) -> Result<Value> {
 
 fn decide(policy: &Value, quotes: Option<&[Candidate<'_>]>) -> Result<Value> {
     let agent = account(&policy["agent"])?;
-    let budget = policy["budget"].as_u64().ok_or("point budget required")?;
-    let reserve = policy["reserve"].as_u64().ok_or("reserve required")?;
-    let stake_cap = policy["max_stake"].as_u64().ok_or("stake limit required")?;
+    let budget = policy["budget"].as_u64().ok_or("point_budget_required")?;
+    let reserve = policy["reserve"].as_u64().ok_or("reserve_required")?;
+    let stake_cap = policy["max_stake"].as_u64().ok_or("stake_limit_required")?;
     let sellers = policy["sellers"]
         .as_array()
         .filter(|s| {
             (1..=256).contains(&s.len()) && s.iter().all(|v| v.as_str().is_some_and(identifier))
         })
-        .ok_or("pinned sellers required")?;
+        .ok_or("pinned_sellers_required")?;
     let needs = policy["values"]
         .as_object()
-        .ok_or("agent values required")?;
+        .ok_or("agent_values_required")?;
     let Some(quotes) = quotes else {
         if !(1..=64).contains(&needs.len())
             || !needs.iter().all(|(id, v)| identifier(id) && v.is_u64())
         {
-            return Err("expected 1-64 valued WTN needs".into());
+            return Err("expected_1_to_64_valued_wtn_needs".into());
         }
         return Ok(json!({"decision":"quote","agent":agent,"unit":"WTN",
             "_links":{"next":{"method":"tools/call","params":{"name":"quotes","arguments":{"needs":needs.keys().collect::<Vec<_>>(),"compact":true},"_meta":{"io.github.kimjooyoon/structuredOnly":true}}}}}));
@@ -302,7 +302,7 @@ fn decide(policy: &Value, quotes: Option<&[Candidate<'_>]>) -> Result<Value> {
 }
 
 fn reject_error<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Result<(), D::Error> {
-    Err(serde::de::Error::custom("failed WTN result"))
+    Err(serde::de::Error::custom("failed_wtn_result"))
 }
 
 fn page_entries<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -381,7 +381,7 @@ pub fn exchange(
         data.clear();
         let n = input.by_ref().take(limit + 1).read_until(b'\n', data)?;
         if n as u64 > limit {
-            return Err("WTN frame limit exceeded".into());
+            return Err("wtn_frame_limit_exceeded".into());
         }
         Ok(n > 0)
     };
@@ -392,7 +392,7 @@ pub fn exchange(
             return if stream {
                 Ok(())
             } else {
-                Err("missing policy".into())
+                Err("missing_policy".into())
             };
         }
         let policy: Value = serde_json::from_slice(&frame)?;
@@ -411,7 +411,7 @@ pub fn exchange(
             next["params"]["arguments"]["since"] = since.into();
         }
         if stream {
-            sequence = sequence.checked_add(1).ok_or("route sequence exhausted")?;
+            sequence = sequence.checked_add(1).ok_or("route_sequence_exhausted")?;
             next["jsonrpc"] = "2.0".into();
             next["id"] = format!("wtn-route-{sequence}").into();
         }
@@ -419,20 +419,20 @@ pub fn exchange(
         output.flush()?;
         if !read(1024 * 1024 + 65536, &mut frame)? {
             return if stream {
-                Err("missing WTN reply".into())
+                Err("missing_wtn_reply".into())
             } else {
                 Ok(())
             };
         }
         let reply: Reply<'_> = serde_json::from_slice(&frame)?;
         if stream && reply.id != request["_links"]["next"]["id"] {
-            return Err("unexpected WTN reply ID".into());
+            return Err("unexpected_wtn_reply_id".into());
         }
         let revision = reply.result.page.revision.as_deref();
         if watch
             && !revision.is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err("expected quote revision".into());
+            return Err("expected_quote_revision".into());
         }
         let token = key.zip(reply.result.page.revision.clone());
         let decision = answer(&policy, &request, reply)?;
@@ -453,7 +453,7 @@ fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
         || !(reply.id.is_string() || reply.id.is_number())
         || reply.result.failed
     {
-        return Err("expected successful MCP response".into());
+        return Err("expected_successful_mcp_response".into());
     }
     let page = reply.result.page;
     if page.unchanged {
@@ -464,7 +464,7 @@ fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
                 .as_str()
                 .is_some_and(|s| s.len() == 64 && Some(s) == page.revision.as_deref())
         {
-            return Err("unexpected unchanged reply".into());
+            return Err("unexpected_unchanged_reply".into());
         }
         return decide(policy, Some(&[]));
     }
@@ -472,17 +472,17 @@ fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
         .as_array()
         .unwrap();
     if page.items.len() != ids.len() || page.positions.into_iter().ne(0..ids.len() as u8) {
-        return Err("quote page does not match requested needs".into());
+        return Err("quote_page_does_not_match_requested_needs".into());
     }
     let mut batch = Vec::with_capacity(ids.len());
     for (item, id) in page.items.iter().zip(ids) {
         let q = &item.fields;
         if q.get("error").is_some() {
             if q["id"] != *id || q.get("need").is_some() {
-                return Err("mismatched WTN error".into());
+                return Err("mismatched_wtn_error".into());
             }
         } else if q["need"] != *id {
-            return Err("mismatched WTN need".into());
+            return Err("mismatched_wtn_need".into());
         }
         if let Some(index) = q.get("offer_source") {
             let source = index
@@ -490,7 +490,7 @@ fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|&i| i < batch.len())
                 .and_then(|i| page.items.get(i))
-                .ok_or("expected earlier offer source")?;
+                .ok_or("expected_earlier_offer_source")?;
             if request["_links"]["next"]["params"]["arguments"]["factor"] != true
                 || item.offers.is_some()
                 || q.get("error").is_some()
@@ -498,13 +498,13 @@ fn answer(policy: &Value, request: &Value, reply: Reply<'_>) -> Result<Value> {
                 || source.fields.get("error").is_some()
                 || id.as_str().is_none_or(|s| s.len() > 100)
             {
-                return Err("invalid offer source".into());
+                return Err("invalid_offer_source".into());
             }
             let name = source.fields["need"]
                 .as_str()
                 .filter(|s| s.len() <= 100)
-                .ok_or("invalid source need")?;
-            let raw = source.offers.ok_or("missing source offers")?;
+                .ok_or("invalid_source_need")?;
+            let raw = source.offers.ok_or("missing_source_offers")?;
             batch.push((q, Some(raw), Some(name)));
         } else {
             batch.push((q, item.offers, None));
@@ -885,7 +885,7 @@ pub fn issuance(value: &Value) -> Result<Value> {
             || !matches!(checked.byte_iter().len(), 20 | 32)
             || wallet.as_str().bytes().any(|b| b.is_ascii_uppercase())
         {
-            return Err("canonical osmo wallet required".into());
+            return Err("canonical_osmo_wallet_required".into());
         }
     }
     if terms.team == terms.pool
@@ -898,7 +898,7 @@ pub fn issuance(value: &Value) -> Result<Value> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     {
-        return Err("invalid issuance terms".into());
+        return Err("invalid_issuance_terms".into());
     }
     Ok(
         json!({"issued":false,"signed":false,"per_wallet":terms.supply/2,"instantiate":{"sender":terms.team,"admin":null,"funds":[],"msg":terms},"_links":{"artifact":{"argv":["cargo","escrow"],"file":"target/wtn_issuer.wasm"},"state":{"contract":"{issuer}","query":{"state":{}}},"next":{"contract":"{issuer}","query":{"next":{}},"signer":terms.pool,"requires":["verify chain, code checksum, immutable issuer address and exact terms"]}}}),

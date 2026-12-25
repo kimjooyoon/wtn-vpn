@@ -53,7 +53,7 @@ fn stamp(home: &Path, uid: u32) -> Result<Stamp> {
                 } else {
                     m.is_file() && m.len() <= limit
                 },
-            "unsafe managed file"
+            "unsafe_managed_file"
         );
         Ok((m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
     })
@@ -77,7 +77,7 @@ fn load(home: &Path, uid: u32, clock: u64, reserve: bool) -> Result<Access> {
     let mut trust: Trust = serde_json::from_slice(&fs::read(&file)?)?;
     let bytes = fs::read(home.join("policy.lines"))?;
     let p = policy::verified(&bytes, trust.length, &trust.digest)?;
-    ensure!(p.organization == trust.organization, "wrong organization");
+    ensure!(p.organization == trust.organization, "wrong_organization");
     let mut changed = bytes.len() != trust.length;
     if changed {
         trust.length = bytes.len();
@@ -96,7 +96,7 @@ fn load(home: &Path, uid: u32, clock: u64, reserve: bool) -> Result<Access> {
     }
     ensure!(
         stamp(home, uid)? == before,
-        "policy changed during validation"
+        "policy_changed_during_validation"
     );
     if reserve && changed {
         let mut update = NamedTempFile::new_in(home)?;
@@ -105,12 +105,12 @@ fn load(home: &Path, uid: u32, clock: u64, reserve: bool) -> Result<Access> {
         update.persist(&file)?;
         lock.sync_all()?;
     }
-    ensure!(eligible, "denied, expired or budget exhausted");
+    ensure!(eligible, "denied_expired_or_budget_exhausted");
     let grant = grant.unwrap().clone();
     let keys = Credentials::read(home, &home.join("peer.der"))?;
-    ensure!(keys.peer_id() == grant.peer_sha256, "wrong peer pin");
+    ensure!(keys.peer_id() == grant.peer_sha256, "wrong_peer_pin");
     let after = stamp(home, uid)?;
-    ensure!(before[2..] == after[2..], "managed input changed");
+    ensure!(before[2..] == after[2..], "managed_input_changed");
     Ok(Access {
         grant,
         keys,
@@ -275,7 +275,7 @@ pub async fn command(action: &str) -> Result<Value> {
             publish(path, "down")?;
             Ok(json!({"state":"down"}))
         }
-        _ => anyhow::bail!("use wtn-vpn graph mac_profile"),
+        _ => anyhow::bail!("no_call"),
     }
 }
 
@@ -314,7 +314,7 @@ async fn managed_utun() -> Result<()> {
         for i in 0..2 {
             waiting.set("accept");
             let tunnel = keys.accept(&ep).await?;
-            waiting.set("status up");
+            waiting.set("status_up");
             while status(&path, now()?)["state"] != "up" {
                 sleep(Duration::from_millis(50)).await;
             }
@@ -333,14 +333,14 @@ async fn managed_utun() -> Result<()> {
             }
             if i == 1 {
                 provision(&home, &controller, ep.local_addr()?, 2, false)?;
-                waiting.set("status denied");
+                waiting.set("status_denied");
                 timeout(Duration::from_secs(5), async {
                     while status(&path, now().unwrap())["state"] != "denied" {
                         sleep(Duration::from_millis(30)).await;
                     }
                 })
                 .await?;
-                waiting.set("session end");
+                waiting.set("session_end");
                 ensure!(
                     timeout(Duration::from_secs(5), tunnel.recv(route, &mut buf))
                         .await?
@@ -357,7 +357,7 @@ async fn managed_utun() -> Result<()> {
     };
     tokio::select! {
         r=supervise(&home,&path)=>r,
-        result=timeout(Duration::from_secs(45),exercise)=>result.map_err(anyhow::Error::from).and_then(|r|r).with_context(||format!("waiting for {}",waiting.get())),
+        result=timeout(Duration::from_secs(45),exercise)=>result.map_err(anyhow::Error::from).and_then(|r|r).with_context(||format!("waiting_for_{}",waiting.get())),
     }
 }
 

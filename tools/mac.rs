@@ -10,6 +10,10 @@ fn run(program: &str, args: &[&str]) {
     );
 }
 fn main() {
+    std::panic::set_hook(Box::new(|why| {
+        let said = why.payload_as_str().unwrap_or_default();
+        eprintln!(r#"{{"error":"not_packaged","said":{said:?}}}"#);
+    }));
     assert_eq!(std::env::consts::OS, "macos", "requires macOS");
     let distribution = match std::env::args().nth(1).as_deref() {
         None => None,
@@ -54,7 +58,7 @@ fn main() {
     let probe = Command::new(&daemon).arg("control").output().unwrap();
     assert!(
         !probe.status.success()
-            && String::from_utf8_lossy(&probe.stderr).contains("managed endpoint: policy required"),
+            && String::from_utf8_lossy(&probe.stderr).contains("managed_endpoint_policy_required"),
         "package requires a managed daemon"
     );
     let path = daemon.to_str().unwrap();

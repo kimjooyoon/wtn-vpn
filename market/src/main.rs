@@ -49,7 +49,7 @@ impl Root {
     fn access(&self) -> Field<Access> {
         let view: Access = serde_json::from_value(self.input["access"].clone())?;
         if view.state != view.pass.state(view.as_of) {
-            return Err("inconsistent access state".into());
+            return Err("inconsistent_access_state".into());
         }
         Ok(view)
     }
@@ -112,7 +112,7 @@ impl Root {
     async fn settle(&self) -> Field<Json<Value>> {
         let view = self.access()?;
         if view.pass.periods.is_none() || !matches!(view.state.as_str(), "active" | "settleable") {
-            return Err("no active or expired series".into());
+            return Err("no_active_or_expired_series".into());
         }
         let action = Action::Settle {
             buyer: view.buyer.clone(),
@@ -130,22 +130,22 @@ impl Root {
         let state = view.state;
         let action = match state.as_str() {
             "idle" => {
-                let peer = self.input["peer"].as_str().ok_or("peer required")?;
+                let peer = self.input["peer"].as_str().ok_or("peer_required")?;
                 if peer.len() != 64
                     || !peer
                         .bytes()
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 {
-                    return Err("invalid peer".into());
+                    return Err("invalid_peer".into());
                 }
                 let plan = self.plan()?;
                 if view.buyer == plan.provider || view.buyer == plan.treasury {
-                    return Err("self purchase".into());
+                    return Err("self_purchase".into());
                 }
                 let periods = self.periods()?;
                 let (gross, _, _, _) = plan.terms(periods).map_err(|e| e.to_string())?;
                 funds = json!([gross]);
-                let order = order.checked_add(1).ok_or("order overflow")?;
+                let order = order.checked_add(1).ok_or("order_overflow")?;
                 if periods == 1 {
                     Action::Fund {
                         order,
@@ -161,7 +161,7 @@ impl Root {
             }
             "funded" => {
                 if self.input["peer"] != pass.peer {
-                    return Err("pinned peer mismatch".into());
+                    return Err("pinned_peer_mismatch".into());
                 }
                 let requested = self.periods()?;
                 match pass.periods {
@@ -169,7 +169,7 @@ impl Root {
                         Action::ActivateSeries { order, periods }
                     }
                     None if requested == 1 => Action::Activate { order },
-                    _ => return Err("period mismatch".into()),
+                    _ => return Err("period_mismatch".into()),
                 }
             }
             "settleable" => Action::Settle {
@@ -185,7 +185,7 @@ impl Root {
                 }
                 return Ok(Json(result));
             }
-            _ => return Err("unknown state".into()),
+            _ => return Err("unknown_state".into()),
         };
         Ok(Json(
             json!({"state":state,"as_of":view.as_of,"signer":view.buyer,"execute":action,"funds":funds,"authorization":"agent_policy","broadcast":false}),
@@ -199,13 +199,31 @@ fn schema(input: Value) -> Schema<Root, EmptyMutation, EmptySubscription> {
         .limit_complexity(96)
         .finish()
 }
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    let Err(error) = run() else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    eprintln!("{}", fault(&error.to_string()));
+    std::process::ExitCode::FAILURE
+}
+// Own errors are codes, what others say is in `said`.
+fn fault(text: &str) -> Value {
+    let is_code = text
+        .bytes()
+        .all(|b| b == b'_' || b.is_ascii_lowercase() || b.is_ascii_digit());
+    let mut fault = json!({"error":if is_code { text } else { "failed" },"_links":{"home":{"argv":["access-market"]}}});
+    if !is_code {
+        fault["said"] = text.into();
+    }
+    fault
+}
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     match env::args().nth(1).as_deref() {
         Some("route") => {
             let stream = match env::args().nth(2).as_deref() {
                 None => false,
                 Some("--stream") if env::args().nth(3).is_none() => true,
-                _ => return Err("expected route [--stream]".into()),
+                _ => return Err("no_call".into()),
             };
             points::exchange(io::stdin().lock(), io::stdout().lock(), stream)
                 .map_err(|e| e.message)?
@@ -215,10 +233,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut data = Vec::new();
             io::stdin().take(65537).read_to_end(&mut data)?;
             if data.len() > 65536 {
-                return Err("64KiB request limit".into());
+                return Err("request_over_64_kib".into());
             }
             let input: Value = serde_json::from_slice(&data)?;
-            let query = input["query"].as_str().ok_or("missing query")?.to_owned();
+            let query = input["query"].as_str().ok_or("missing_query")?.to_owned();
             let res = futures_lite::future::block_on(schema(input).execute(query));
             println!("{}", serde_json::to_string(&res)?);
             if !res.errors.is_empty() {
