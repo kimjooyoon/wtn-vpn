@@ -133,12 +133,10 @@ async fn run() -> Result<Value> {
                     )?
                 };
                 let tunnel = if *role == "listen" {
-                    loop {
-                        match credentials.accept(&endpoint).await {
-                            Ok(c) => break c,
-                            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                        }
-                    }
+                    let tunnel = credentials.accept(&endpoint).await?;
+                    // One session per process: nobody asks for the next one, so none is kept.
+                    endpoint.set_server_config(None);
+                    tunnel
                 } else {
                     credentials.connect(&endpoint, address).await?
                 };

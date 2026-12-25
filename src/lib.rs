@@ -12,16 +12,33 @@ use rustls::{
 use std::{
     fs,
     io::Write,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::Arc,
     time::Duration,
 };
+use tokio::task::{AbortHandle, JoinSet};
 
 const DNS: &str = "peer.wtn.invalid";
 const ALPN: &[u8] = b"wtn-ip/1";
 pub const MTU: u16 = 1100;
+/// The most handshakes at a time. One more ends the oldest of the network that has the most.
+const HANDSHAKES: usize = 64;
+const HANDSHAKE_TIME: Duration = Duration::from_secs(8);
+
+/// Whoever has one IPv6 address has all of its /64.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into(),
+        ip => ip,
+    }
+}
+/// The first of those that occur most often.
+fn crowded(sources: &[IpAddr]) -> usize {
+    let count = |at: &usize| sources.iter().filter(|ip| **ip == sources[*at]).count();
+    (0..sources.len()).rev().max_by_key(count).unwrap_or(0)
+}
 
 pub fn identity(dir: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dir)?;
@@ -120,10 +137,37 @@ impl Credentials {
         let c = ep.connect(remote, DNS)?.await?;
         self.authorize(c)
     }
+    /// Waits until the paired peer is in. Others neither end the wait nor hold it up.
     pub async fn accept(&self, ep: &Endpoint) -> Result<Tunnel> {
-        let incoming = ep.accept().await.context("listener closed")?;
-        let c = tokio::time::timeout(Duration::from_secs(8), incoming).await??;
-        self.authorize(c)
+        let mut running = JoinSet::new();
+        let mut open: Vec<(IpAddr, AbortHandle)> = Vec::new();
+        loop {
+            tokio::select! {
+                incoming = ep.accept() => {
+                    let incoming = incoming.context("listener closed")?;
+                    // Nothing is kept for an address until it has answered.
+                    if !incoming.remote_address_validated() {
+                        let _ = incoming.retry();
+                        continue;
+                    }
+                    open.retain(|(_, handshake)| !handshake.is_finished());
+                    if open.len() >= HANDSHAKES {
+                        let sources: Vec<_> = open.iter().map(|(from, _)| *from).collect();
+                        open.remove(crowded(&sources)).1.abort();
+                    }
+                    let from = network(incoming.remote_address().ip());
+                    if let Ok(connecting) = incoming.accept() {
+                        let handshake = tokio::time::timeout(HANDSHAKE_TIME, connecting);
+                        open.push((from, running.spawn(handshake)));
+                    }
+                }
+                Some(done) = running.join_next() => {
+                    if let Ok(Ok(Ok(c))) = done && let Ok(tunnel) = self.authorize(c) {
+                        return Ok(tunnel);
+                    }
+                }
+            }
+        }
     }
     fn authorize(&self, c: Connection) -> Result<Tunnel> {
         let chain = c
@@ -226,6 +270,7 @@ impl Tunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
     fn loopback() -> SocketAddr {
         "127.0.0.1:0".parse().unwrap()
     }
@@ -311,15 +356,130 @@ mod tests {
                 b.client(loopback(), Arc::new(p))?
             };
             let addr = server.local_addr()?;
-            let (listener, dialer) = tokio::time::timeout(Duration::from_secs(4), async {
-                tokio::join!(a.accept(&server), b.connect(&client, addr))
+            let refused = async {
+                match b.connect(&client, addr).await {
+                    // The dialer is done before the listener has seen its certificate.
+                    Ok(tunnel) if wrong_key => drop(tunnel.0.closed().await),
+                    dialer => assert!(dialer.is_err()),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::select! {
+                    _ = a.accept(&server) => panic!("a stranger is in"),
+                    () = refused => {}
+                }
             })
             .await?;
-            assert!(listener.is_err());
-            if !wrong_key {
-                assert!(dialer.is_err());
-            }
         }
         Ok(())
+    }
+    /// What a dialer sends first, taken by a socket that never answers.
+    async fn first_datagram(stranger: &Credentials) -> Result<Vec<u8>> {
+        let trap = UdpSocket::bind(loopback()).await?;
+        let ep = stranger.dial(loopback())?;
+        let mut buf = vec![0; 2048];
+        tokio::select! {
+            _ = stranger.connect(&ep, trap.local_addr()?) => panic!("nobody answers"),
+            n = trap.recv(&mut buf) => buf.truncate(n?),
+        }
+        Ok(buf)
+    }
+    /// A dialer that gets the first answer alone: enough to prove its address, and never to finish.
+    async fn half_open(stranger: &Credentials, server: SocketAddr) -> Result<()> {
+        let near = UdpSocket::bind(loopback()).await?;
+        let far = UdpSocket::bind(loopback()).await?;
+        far.connect(server).await?;
+        let ep = stranger.dial(loopback())?;
+        let relay = async {
+            let (mut sent, mut answer) = (vec![0; 2048], vec![0; 2048]);
+            let (mut dialer, mut answers) = (None, 0);
+            loop {
+                tokio::select! {
+                    got = near.recv_from(&mut sent) => {
+                        let (n, from) = got?;
+                        dialer = Some(from);
+                        far.send(&sent[..n]).await?;
+                    }
+                    n = far.recv(&mut answer) => {
+                        answers += 1;
+                        if answers == 1 && let Some(dialer) = dialer {
+                            near.send_to(&answer[..n?], dialer).await?;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            _ = stranger.connect(&ep, near.local_addr()?) => Ok(()),
+            result = relay => result,
+        }
+    }
+    #[tokio::test]
+    async fn strangers_do_not_hold_up_the_paired_peer() -> Result<()> {
+        let (a, b) = peers();
+        let (mut stranger, other) = peers();
+        stranger.peer = b.peer.clone();
+        drop(other);
+        let stranger = Arc::new(stranger);
+        let server = a.listen(loopback())?;
+        let address = server.local_addr()?;
+        let first = first_datagram(&stranger).await?;
+        let scene = async {
+            let mut sockets = Vec::new();
+            for _ in 0..4 * HANDSHAKES {
+                let socket = UdpSocket::bind(loopback()).await?;
+                socket.send_to(&first, address).await?;
+                sockets.push(socket);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(server.open_connections(), 0, "kept for a mere datagram");
+            let mut strangers = JoinSet::new();
+            for _ in 0..HANDSHAKES + 16 {
+                let stranger = stranger.clone();
+                strangers.spawn(async move { half_open(&stranger, address).await });
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(server.open_connections() >= HANDSHAKES, "no stranger came");
+            let client = b.dial(loopback())?;
+            let start = std::time::Instant::now();
+            let tunnel = b.connect(&client, address).await?;
+            Ok::<_, anyhow::Error>((tunnel, client, start.elapsed()))
+        };
+        let done = async { tokio::try_join!(a.accept(&server), scene) };
+        let (near, (far, _client, waited)) =
+            tokio::time::timeout(Duration::from_secs(5), done).await??;
+        println!("the paired peer waited {waited:?}");
+        assert!(waited < Duration::from_secs(1), "{waited:?}");
+        // As `listen` does it: no further handshake, and the tunnel stays.
+        server.set_server_config(None);
+        let next = || tokio::time::timeout(Duration::from_millis(200), server.accept());
+        // Those who came just before.
+        while next().await.is_ok() {}
+        let socket = UdpSocket::bind(loopback()).await?;
+        socket.send_to(&first, address).await?;
+        assert!(next().await.is_err(), "a stranger is kept for nobody");
+        let route = Route::new("10.42.1.1".parse()?, "10.42.1.2".parse()?)?;
+        assert!(near.send(route, &packet(route))?);
+        let mut buf = [0; MTU as usize];
+        let got = tokio::time::timeout(Duration::from_secs(2), far.recv(route.reverse(), &mut buf));
+        assert_eq!(got.await??, usize::from(MTU));
+        Ok(())
+    }
+    #[test]
+    fn the_oldest_of_the_most_crowded_network_goes_first() {
+        let ips = |all: &str| -> Vec<IpAddr> {
+            all.split(' ')
+                .map(|ip| network(ip.parse().unwrap()))
+                .collect()
+        };
+        for (all, at) in [
+            ("10.0.0.1 10.0.0.2 10.0.0.2", 1),
+            ("10.0.0.1 10.0.0.2 10.0.0.3", 0),
+            ("10.0.0.1 2001:db8::1 2001:db8::2:1", 1),
+            ("2001:db8::1 2001:db8:0:1::1 2001:db8:0:1::2", 1),
+            ("10.0.0.2 10.0.0.1 ::ffff:10.0.0.1", 1),
+        ] {
+            assert_eq!(crowded(&ips(all)), at, "{all}");
+        }
     }
 }
