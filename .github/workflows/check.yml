@@ -18,9 +18,9 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
       - run: rustup target add wasm32-unknown-unknown
-      - uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+      - uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
         with:
-          sha256: 76270771fb16a4171d84b49ef5fb3c990b61590d102bd12ae6d325facb19b4b1
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
           run: |
             cargo fmt --all --check
             cargo build --locked -p wtn-vpn
@@ -59,9 +59,9 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
       - run: rustup target add wasm32-unknown-unknown
-      - uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+      - uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
         with:
-          sha256: 76270771fb16a4171d84b49ef5fb3c990b61590d102bd12ae6d325facb19b4b1
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
           install: cosmwasm-check@3.0.12
           run: cargo escrow
   managed-mac:
@@ -72,9 +72,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
-      - uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+      - uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
         with:
-          sha256: 76270771fb16a4171d84b49ef5fb3c990b61590d102bd12ae6d325facb19b4b1
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
           run: |
             cargo test --locked -p wtn-vpn
             cargo mac

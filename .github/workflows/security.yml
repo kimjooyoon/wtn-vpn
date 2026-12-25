@@ -29,9 +29,9 @@ jobs:
           npm audit --ignore-scripts --registry=https://registry.npmjs.org
       # Check all WTN lockfiles against one RustSec revision
       - if: success() || failure()
-        uses: kimjooyoon/formal@69ccc615a2d6270a832ba957a88fe28198384163
+        uses: kimjooyoon/formal@501fc2b5580021f95a412cfaa56f6392fd05d1d1
         with:
-          sha256: 76270771fb16a4171d84b49ef5fb3c990b61590d102bd12ae6d325facb19b4b1
+          sha256: d52905f5de033990ceabaf813063b927dc9100224d52277a0420eedaa57c2d4d
           install: cargo-audit@0.23.0
           run: |
             cd "$RUNNER_TEMP"
