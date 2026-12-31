@@ -1,7 +1,6 @@
 use super::*;
 use lines::{Document, Signer, Store, Text};
 use serde::{Deserialize, Serialize};
-#[cfg(any(test, target_os = "macos"))]
 use std::io::Write;
 use std::{collections::BTreeSet, io::Read, net::Ipv4Addr};
 pub const MAX: usize = 16 * 1024 * 1024;
@@ -49,7 +48,7 @@ impl Policy {
             "invalid_scope_or_reason"
         );
         ensure!(
-            self.revision == previous.map_or(1, |p| p.revision.saturating_add(1))
+            Some(self.revision) == previous.map_or(Some(1), |p| p.revision.checked_add(1))
                 && previous.is_none_or(
                     |p| p.organization == self.organization && p.issued_at <= self.issued_at
                 ),
@@ -140,45 +139,49 @@ impl Document for History {
         Ok(())
     }
 }
-fn store(file: &Path, keys: &Path) -> Result<Store<History>> {
-    Ok(Store::with_keys(file.to_str().context("non_utf8_path")?, keys.to_owned()).with_sync())
-}
+#[path = "policy_log.rs"]
+mod signed;
+use signed::{ALG, DOMAIN, KEY, PUBLIC, SIG};
+
 pub fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
-fn records(bytes: &[u8]) -> Result<()> {
+
+fn archive(bytes: &[u8]) -> Result<Policy> {
     ensure!(
         bytes.len() <= MAX && bytes.ends_with(b"\n"),
         "incomplete_or_oversized_policy_log"
     );
-    let mut lines = std::str::from_utf8(bytes)?.lines();
+    let mut rows = std::str::from_utf8(bytes)?.lines();
     ensure!(
-        lines
-            .next()
+        rows.next()
             .is_some_and(|l| l.starts_with("key controller "))
-            && lines.all(|l| l.starts_with("wtn-vpn/v1 ")),
+            && rows.all(|l| l.starts_with("wtn-vpn/v1 ")),
         "unexpected_authority_or_record"
     );
-    Ok(())
-}
-#[cfg(any(test, target_os = "macos"))]
-pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<Policy> {
-    ensure!(
-        length > 0
-            && bytes
-                .get(..length)
-                .is_some_and(|b| b.ends_with(b"\n") && hash(b) == digest),
-        "policy_rollback_or_wrong_authority"
-    );
-    records(bytes)?;
     let mut snapshot = tempfile::NamedTempFile::new()?;
     snapshot.write_all(bytes)?;
-    let mut log = store(snapshot.path(), snapshot.path())?;
+    let mut log =
+        Store::<History>::new(snapshot.path().to_str().context("non_utf8_path")?).without_signing();
     log.read()
         .map_err(anyhow::Error::msg)?
         .head
         .clone()
         .context("no_active_revision")
+}
+
+#[cfg(any(test, target_os = "macos"))]
+pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<Policy> {
+    ensure!(
+        bytes.len() <= MAX
+            && bytes.ends_with(b"\n")
+            && length > 0
+            && bytes.get(..length).is_some_and(|b| b.ends_with(b"\n")
+                && b.iter().filter(|x| **x == b'\n').take(2).count() == 2
+                && hash(b) == digest),
+        "policy_rollback_or_wrong_authority"
+    );
+    signed::replay(bytes)?.head.context("no_active_revision")
 }
 
 #[derive(Deserialize)]
@@ -187,12 +190,19 @@ struct Request {
     op: String,
     desired: Option<Policy>,
     plan: Option<String>,
+    signature: Option<String>,
     since: Option<String>,
 }
 
 pub fn discover() -> Value {
-    json!({"schema":schemars::schema_for!(Policy),"version":"wtn-vpn/v1","authority":"lines/controller","encryption":"X25519MLKEM768","max_lease_seconds":86400,
-    "limits":{"devices":256,"ports":64,"ledger_bytes":MAX},"_links":{"discover":{"op":"discover"},"observe":{"op":"observe"},"plan":{"op":"plan","required":["desired"]},"apply":{"op":"apply","required":["desired","plan"]},"watch":{"op":"watch","required":["since"]},"recover":{"op":"recover","required":["desired","plan"],"grants":[]}}})
+    json!({"schema":schemars::schema_for!(Policy),"version":DOMAIN,"authority":ALG,
+        "enroll":{"file":PUBLIC,"raw_public_key_bytes":KEY,"historical":"wtn-vpn/v1","migrate":false},
+        "signed":{"input":"utf8(message)","algorithm":ALG,"signature":"lower_hex","bytes":SIG,"key":"external"},
+        "encryption":"X25519MLKEM768","max_lease_seconds":86400,
+        "limits":{"devices":256,"ports":64,"ledger_bytes":MAX},
+        "_links":{"discover":{"op":"discover"},"observe":{"op":"observe"},"watch":{"op":"watch","required":["since"]},
+        "plan":{"op":"plan","required":["desired"]},"apply":{"op":"apply","required":["desired","plan","signature"]},
+        "recover":{"op":"recover","required":["desired","plan","signature"],"grants":[]}}})
 }
 
 pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
@@ -211,26 +221,42 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     let lock = fs::File::open(dir)?;
     lock.lock()?;
     let path = dir.join("policy.lines");
-    let mut log = store(&path, &dir.join("keys"))?;
-    let (current, base) = if path.try_exists()? {
-        ensure!(fs::metadata(&path)?.len() <= MAX as u64, "log_limit");
-        records(&fs::read(&path)?)?;
-        let (doc, base) = log.read_versioned().map_err(anyhow::Error::msg)?;
-        (doc.head.clone(), base)
-    } else {
-        (None, String::new())
-    };
-    let live = current
+    let mut bytes = Vec::new();
+    if path.try_exists()? {
+        let m = fs::symlink_metadata(&path)?;
+        ensure!(
+            m.is_file() && m.len() > 0 && m.len() <= MAX as u64,
+            "log_limit"
+        );
+        fs::File::open(&path)?
+            .take(MAX as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(m.len() == bytes.len() as u64, "log_changed");
+    }
+    let observe = matches!(req.op.as_str(), "observe" | "watch");
+    if bytes.starts_with(b"key ") {
+        ensure!(observe, "pqc_enrollment_required");
+        let current = archive(&bytes)?;
+        let since = hash(&bytes);
+        return Ok(
+            json!({"version":"wtn-vpn/v1","historical":true,"live":false,"desired":current,
+            "changed":req.op != "watch" || req.since.as_ref()!=Some(&since),
+            "_links":{"watch":{"op":"watch","since":since}}}),
+        );
+    }
+    let mut log = signed::controller(dir, &mut bytes)?;
+    let live = log
+        .head
         .as_ref()
         .is_some_and(|p| p.live(now) && !p.grants.is_empty());
-    let token = format!("{base}/{live}");
+    let token = format!("{}/{live}", log.digest());
     let watch = json!({"op":"watch","since":token});
     if req.op == "watch" && req.since.as_deref() == Some(&token) {
         return Ok(json!({"changed":false,"_links":{"watch":watch}}));
     }
-    if req.op == "observe" || req.op == "watch" {
+    if observe {
         return Ok(
-            json!({"changed":true,"desired":current,"live":live,"_links":{"watch":watch,"plan":{"op":"plan"}}}),
+            json!({"version":DOMAIN,"changed":true,"desired":log.head,"live":live,"_links":{"watch":watch,"plan":{"op":"plan"}}}),
         );
     }
     ensure!(
@@ -239,118 +265,50 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     );
     let desired = req.desired.context("missing_desired")?;
     ensure!(desired.live(now), "expired_or_future_policy");
-    let unchanged = current.as_ref() == Some(&desired);
-    if !unchanged {
-        desired.check(current.as_ref())?;
-        directory::check(dir, &desired)?;
-    }
-    let line = format!("wtn-vpn/v1 {}", serde_json::to_string(&desired)?);
-    let plan = hash(&serde_json::to_vec(&(&base, &line))?);
+    let unchanged = log.head.as_ref() == Some(&desired);
     let op = if desired.grants.is_empty() {
         "recover"
     } else {
         "apply"
     };
     if req.op == "plan" {
+        if unchanged {
+            return Ok(json!({"changed":false,"_links":{"watch":watch}}));
+        }
+        let message = log.message(&desired)?;
+        ensure!(
+            bytes.len() + serde_json::to_vec(&desired)?.len() + 2 * SIG + 6 <= MAX,
+            "log_limit"
+        );
+        directory::check(dir, &desired)?;
+        let plan = hash(message.as_bytes());
         return Ok(
-            json!({"changed":!unchanged,"plan":plan,"_links":{"next":{"op":op,"plan":plan,"desired":desired},"watch":watch}}),
+            json!({"changed":true,"plan":plan,"message":message,"authority_sha256":hash(&log.key),
+            "algorithm":ALG,"required":["signature"],
+            "_links":{"next":{"op":op,"plan":plan,"desired":desired},"watch":watch}}),
         );
     }
     ensure!(req.op == op, "wrong_operation");
-    if !unchanged {
-        ensure!(req.plan.as_deref() == Some(&plan), "plan_changed");
-        let size = if path.try_exists()? {
-            fs::metadata(&path)?.len()
-        } else {
-            0
-        };
-        ensure!(size + line.len() as u64 + 512 <= MAX as u64, "log_limit");
-        let rev = if base.is_empty() {
-            ensure!(
-                log.key("controller").map_err(anyhow::Error::msg)?.1,
-                "controller_missing"
-            );
-            log.read_versioned().map_err(anyhow::Error::msg)?.1
-        } else {
-            base.clone()
-        };
-        log.add_at(&line, &rev).map_err(anyhow::Error::msg)?;
+    let signature = req.signature.context("missing_policy_signature")?;
+    let plan = req.plan.context("missing_plan")?;
+    if unchanged {
+        ensure!(log.last == Some((plan, signature)), "plan_changed");
+    } else {
+        ensure!(
+            hash(log.message(&desired)?.as_bytes()) == plan,
+            "plan_changed"
+        );
+        let row = log.admit(desired.clone(), &signature)?;
+        directory::check(dir, &desired)?;
+        bytes.extend_from_slice(&row);
+        signed::persist(dir, &path, &bytes)?;
     }
-    let bytes = fs::read(&path)?;
-    let revision = log.read_versioned().map_err(anyhow::Error::msg)?.1;
-    Ok(
-        json!({"changed":!unchanged,"revision":desired.revision,"anchor":{"organization":desired.organization,"length":bytes.len(),"digest":hash(&bytes)},"_links":{"watch":{"op":"watch","since":format!("{revision}/{}",!desired.grants.is_empty())}}}),
-    )
+    let revision = log.digest();
+    Ok(json!({"changed":!unchanged,"revision":desired.revision,
+        "anchor":{"organization":desired.organization,"length":bytes.len(),"digest":revision},
+        "_links":{"watch":{"op":"watch","since":format!("{revision}/{}",!desired.grants.is_empty())}}}))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn signed_transitions() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-        let run = |r: &Value, now| execute(dir.path(), r.to_string().as_bytes(), now);
-        let mut desired = json!({"organization":"org","revision":1,"issued_at":10,"expires_at":50,"attempt_limit":4,"reason":"hire","grants":[{"department":"dev","device":"a".repeat(64),"peer_sha256":"b".repeat(64),"local":"10.0.0.2","remote":"10.0.0.1","endpoint":"192.0.2.1:443","tcp":[443],"udp":[]}]});
-        let plan = |p: &Value| {
-            run(&json!({"op":"plan","desired":p}), 11).map(|v| v["_links"]["next"].clone())
-        };
-        for (field, bad) in [
-            ("device", json!("x")),
-            ("tcp", json!([80, 80])),
-            ("udp", json!([0])),
-            ("endpoint", json!("10.0.0.1:77")),
-            ("fail_closed", json!(false)),
-        ] {
-            let mut p = desired.clone();
-            p["grants"][0][field] = bad;
-            assert!(plan(&p).is_err());
-        }
-        let apply = plan(&desired)?;
-        let mut bad = apply.clone();
-        bad["desired"]["reason"] = json!("tamper");
-        assert!(run(&bad, 11).is_err());
-        assert!(run(&apply, 50).is_err());
-        let out = run(&apply, 11)?;
-        let path = dir.path().join("policy.lines");
-        let original = fs::read(&path)?;
-        assert_eq!(run(&apply, 12)?["changed"], false);
-        assert_eq!(fs::read(&path)?, original);
-        let watch = &out["_links"]["watch"];
-        assert_eq!(run(watch, 15)?["changed"], false);
-        assert_eq!(run(watch, 50)?["live"], false);
-        desired["revision"] = json!(2);
-        desired["organization"] = json!("alien");
-        assert!(plan(&desired).is_err());
-        desired["organization"] = json!("org");
-        let stale = plan(&desired)?;
-        desired["grants"] = json!([]);
-        let recover = plan(&desired)?;
-        assert_eq!(recover["op"], "recover");
-        run(&recover, 12)?;
-        assert!(run(&stale, 12).is_err());
-        let digest = hash(&original);
-        let mut log = fs::read(path)?;
-        let latest = verified(&log, original.len(), &digest)?;
-        assert!(latest.grants.is_empty());
-        assert_eq!(latest.revision, 2);
-        let revoked = hash(&log);
-        assert!(verified(&original, log.len(), &revoked).is_err());
-        for end in original.len() + 1..log.len() {
-            assert!(
-                verified(&log[..end], original.len(), &digest).is_err(),
-                "{end}"
-            );
-        }
-        assert!(verified(&log, log.len(), &revoked)?.grants.is_empty());
-        let observed = run(watch, 12)?;
-        assert_eq!(observed["changed"], true);
-        assert_eq!(observed["live"], false);
-        assert_eq!(observed["desired"]["revision"], 2);
-        assert_eq!(run(&observed["_links"]["watch"], 12)?["changed"], false);
-        let pos = log.windows(4).rposition(|v| v == b"hire").unwrap();
-        log[pos] = b'f';
-        assert!(verified(&log, original.len(), &digest).is_err());
-        Ok(())
-    }
-}
+#[path = "policy_tests.rs"]
+pub(crate) mod tests;

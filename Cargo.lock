@@ -1720,7 +1720,7 @@ dependencies = [
 [[package]]
 name = "lines"
 version = "0.1.0"
-source = "git+https://github.com/kimjooyoon/lines#30cc3e5e8db9666846d98991b761f817522d6d17"
+source = "git+https://github.com/kimjooyoon/lines#9d258b8f13662fad7957edd237ca9c49d0789d26"
 dependencies = [
  "bytemuck",
  "compact_str",
@@ -3335,11 +3335,14 @@ name = "wtn-vpn"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
+ "hex",
  "lines",
  "quinn",
  "rcgen",
  "rusqlite",
  "rustls",
+ "rustls-webpki",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -3347,6 +3350,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tun",
+ "x509-parser",
 ]
 
 [[package]]

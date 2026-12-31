@@ -22,7 +22,7 @@ fn graph(id: Option<&str>) -> Result<Value> {
     let links = |n: &Value| json!({"href":format!("vpn:{}",n["id"].as_str().unwrap()),"argv":["wtn-vpn","graph",n["id"]],"op":n["op"]});
     let Some(id) = id else {
         return Ok(
-            json!({"protocol":"wtn-ip/1","kx":"X25519MLKEM768","mtu":wtn_vpn::MTU,"_links":{"tasks":nodes.iter().map(links).collect::<Vec<_>>()}}),
+            json!({"protocol":"wtn-ip/1","kx":"X25519MLKEM768","authentication":"ML-DSA-65","mtu":wtn_vpn::MTU,"_links":{"tasks":nodes.iter().map(links).collect::<Vec<_>>()}}),
         );
     };
     let current = nodes
