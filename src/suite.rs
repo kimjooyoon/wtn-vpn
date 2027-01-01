@@ -36,26 +36,18 @@ pub const V3: Suite = Suite {
 };
 
 pub(super) fn identity_suite(oid: &str) -> Result<Suite> {
-    [V3, V2]
-        .into_iter()
-        .find(|s| s.oid == oid)
+    (oid == V3.oid)
+        .then_some(V3)
         .context("unsupported_identity_suite")
 }
 
-pub(super) fn provider(suite: Suite) -> Arc<CryptoProvider> {
-    static ML65: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-        all: &[webpki::aws_lc_rs::ML_DSA_65],
-        mapping: &[(SignatureScheme::ML_DSA_65, &[webpki::aws_lc_rs::ML_DSA_65])],
-    };
+pub(super) fn provider() -> Arc<CryptoProvider> {
     static ML87: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
         all: &[webpki::aws_lc_rs::ML_DSA_87],
         mapping: &[(SignatureScheme::ML_DSA_87, &[webpki::aws_lc_rs::ML_DSA_87])],
     };
     let mut p = aws_lc_rs::default_provider();
-    (p.kx_groups, p.signature_verification_algorithms) = match suite {
-        V3 => (vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024], ML87),
-        V2 => (vec![aws_lc_rs::kx_group::X25519MLKEM768], ML65),
-        _ => unreachable!(),
-    };
+    p.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024];
+    p.signature_verification_algorithms = ML87;
     Arc::new(p)
 }

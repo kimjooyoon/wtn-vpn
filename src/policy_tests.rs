@@ -275,23 +275,56 @@ fn v2_checkpoint_replays_but_never_selects_a_different_root() -> Result<()> {
     let file = dir.path().join("policy.lines");
     fs::write(&file, &log)?;
     let bytes = log.as_bytes();
-    assert_eq!(verified(bytes, bytes.len(), &hash(bytes))?, (V2, policy));
-    let observe = || execute(dir.path(), br#"{"op":"observe"}"#.as_slice(), 11);
-    assert_eq!(observe()?["algorithm"], V2.algorithm);
-    let discovery = execute(dir.path(), br#"{"op":"discover"}"#.as_slice(), 11)?;
-    assert_eq!(discovery["version"], V2.domain);
-    assert_eq!(discovery["signed"]["bytes"], V2.signature);
-    assert!(discovery["_links"].get("rotate").is_none());
-    let mut next = initial();
-    next["revision"] = json!(2);
-    next["grants"] = json!([]);
-    let rotate = json!({"op":"plan","desired":next,"next_public_key":hex::encode(key)});
+    let mut history = signed::replay(bytes)?;
     assert_eq!(
-        execute(dir.path(), rotate.to_string().as_bytes(), 11)
+        history.message(&policy, None).unwrap_err().to_string(),
+        "historical_only"
+    );
+    assert_eq!(
+        history
+            .admit(policy.clone(), Approval::Policy(String::new()))
             .unwrap_err()
             .to_string(),
-        "v3_rotation_required"
+        "historical_only"
     );
+    assert_eq!(history.digest(), hash(bytes));
+    assert_eq!(
+        verified(bytes, bytes.len(), &hash(bytes))
+            .unwrap_err()
+            .to_string(),
+        "historical_only"
+    );
+    let observe = || execute(dir.path(), br#"{"op":"observe"}"#.as_slice(), 11);
+    let observed = observe()?;
+    assert_eq!(observed["algorithm"], V2.algorithm);
+    assert_eq!(observed["desired"], json!(policy));
+    assert_eq!(observed["historical"], true);
+    assert_eq!(observed["live"], false);
+    assert!(observed["_links"].get("plan").is_none());
+    let discovery = execute(dir.path(), br#"{"op":"discover"}"#.as_slice(), 11)?;
+    assert_eq!(discovery["version"], V2.domain);
+    assert_eq!(discovery["historical"], true);
+    assert!(discovery.get("signed").is_none());
+    for op in ["rotate", "plan", "apply", "recover"] {
+        assert!(discovery["_links"].get(op).is_none());
+        let input = json!({"op":op,"desired":initial(),"next_public_key":hex::encode(key)});
+        assert_eq!(
+            execute(dir.path(), input.to_string().as_bytes(), 11)
+                .unwrap_err()
+                .to_string(),
+            "historical_only"
+        );
+        assert_eq!(
+            execute(
+                dir.path(),
+                json!({"op":op,"desired":initial()}).to_string().as_bytes(),
+                11
+            )
+            .unwrap_err()
+            .to_string(),
+            "historical_only"
+        );
+    }
     assert_eq!(fs::read(&file)?, bytes);
     enroll(dir.path())?;
     assert_eq!(

@@ -186,6 +186,7 @@ pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<(Suite, Pol
         "policy_rollback_or_wrong_authority"
     );
     let log = signed::replay(bytes)?;
+    ensure!(log.suite == V3, "historical_only");
     Ok((log.suite, log.head.context("no_active_revision")?))
 }
 
@@ -208,7 +209,7 @@ pub fn discover() -> Value {
 fn discovery(suite: Suite) -> Value {
     let mut value = json!({"schema":schemars::schema_for!(Policy),"version":suite.domain,"authority":suite.algorithm,
         "enroll":{"file":suite.controller,"raw_public_key_bytes":suite.key,"historical":"wtn-vpn/v1","migrate":false},
-        "existing":{"version":V2.domain,"authority":V2.algorithm,"file":V2.controller,
+        "existing":{"version":V2.domain,"historical":true,"access":false,"authority":V2.algorithm,"file":V2.controller,
             "raw_public_key_bytes":V2.key,"signature_bytes":V2.signature,"kx":V2.kx,"protocol":V2.protocol},
         "signed":{"input":"utf8(message)","algorithm":suite.algorithm,"signature":"lower_hex","bytes":suite.signature,"key":"external"},
         "rotation":{"root":V3.controller,"replace_root":false,"next_public_key":"lower_hex",
@@ -222,7 +223,13 @@ fn discovery(suite: Suite) -> Value {
     if suite == V2 {
         value.as_object_mut().unwrap().remove("rotation");
         value.as_object_mut().unwrap().remove("existing");
-        value["_links"].as_object_mut().unwrap().remove("rotate");
+        value["historical"] = json!(true);
+        value["live"] = json!(false);
+        value.as_object_mut().unwrap().remove("signed");
+        value["_links"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| matches!(k.as_str(), "observe" | "watch" | "discover"));
     }
     value
 }
@@ -280,14 +287,22 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     if req.op == "discover" {
         return Ok(discovery(log.suite));
     }
-    let live = log
-        .head
-        .as_ref()
-        .is_some_and(|p| p.live(now) && !p.grants.is_empty());
+    ensure!(log.suite == V3 || observe, "historical_only");
+    let live = log.suite == V3
+        && log
+            .head
+            .as_ref()
+            .is_some_and(|p| p.live(now) && !p.grants.is_empty());
     let token = format!("{}/{live}", log.digest());
     let watch = json!({"op":"watch","since":token});
     if req.op == "watch" && req.since.as_deref() == Some(&token) {
         return Ok(json!({"changed":false,"_links":{"watch":watch}}));
+    }
+    if log.suite == V2 {
+        return Ok(
+            json!({"version":V2.domain,"algorithm":V2.algorithm,"historical":true,"live":false,
+            "changed":true,"desired":log.head,"authority_sha256":hash(&log.key),"_links":{"watch":watch}}),
+        );
     }
     if observe {
         return Ok(

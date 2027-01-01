@@ -72,7 +72,7 @@ fn check_identity(der: &CertificateDer<'_>) -> Result<Suite> {
         .map_err(|_| anyhow::anyhow!("invalid_certificate"))?;
     let leaf = webpki::EndEntityCert::try_from(der)?;
     let suite = suite::identity_suite(&cert.public_key().algorithm.algorithm.to_id_string())?;
-    let algorithms = provider(suite).signature_verification_algorithms.all;
+    let algorithms = provider().signature_verification_algorithms.all;
     ensure!(
         rest.is_empty()
             && cert.issuer() == cert.subject()
@@ -148,7 +148,7 @@ impl Credentials {
         rustls::sign::CertifiedKey::from_der(
             vec![cert.clone()],
             key.clone_key().into(),
-            &provider(suite),
+            &provider(),
         )?
         .keys_match()?;
         Ok(Self {
@@ -164,12 +164,10 @@ impl Credentials {
         Ok(roots)
     }
     pub fn listen(&self, addr: SocketAddr) -> Result<Endpoint> {
-        let verifier = WebPkiClientVerifier::builder_with_provider(
-            Arc::new(self.trust()?),
-            provider(self.suite),
-        )
-        .build()?;
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider(self.suite))
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(self.trust()?), provider())
+                .build()?;
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![self.cert.clone()], self.key.clone_key().into())?;
@@ -181,7 +179,7 @@ impl Credentials {
         Ok(Endpoint::server(config, addr)?)
     }
     pub fn dial(&self, bind: SocketAddr) -> Result<Endpoint> {
-        self.client(bind, provider(self.suite))
+        self.client(bind, provider())
     }
     fn client(&self, bind: SocketAddr, crypto: Arc<CryptoProvider>) -> Result<Endpoint> {
         let mut tls = rustls::ClientConfig::builder_with_provider(crypto)

@@ -129,7 +129,7 @@ pub(super) fn replay(bytes: &[u8]) -> Result<Log> {
     for row in rows {
         let (policy, approval): (Policy, Approval) = serde_json::from_slice(row)?;
         ensure!(
-            row == log.admit(policy, approval)?,
+            row == log.apply_record(policy, approval)?,
             "noncanonical_policy_record"
         );
     }
@@ -162,6 +162,11 @@ impl Log {
     }
 
     pub fn message(&self, policy: &Policy, next: Option<&str>) -> Result<String> {
+        ensure!(self.suite == V3, "historical_only");
+        self.record_message(policy, next)
+    }
+
+    fn record_message(&self, policy: &Policy, next: Option<&str>) -> Result<String> {
         policy.check(self.head.as_ref())?;
         if let Some(next) = next {
             ensure!(self.suite == V3, "v3_rotation_required");
@@ -197,6 +202,11 @@ impl Log {
     }
 
     pub fn admit(&mut self, policy: Policy, approval: Approval) -> Result<Vec<u8>> {
+        ensure!(self.suite == V3, "historical_only");
+        self.apply_record(policy, approval)
+    }
+
+    fn apply_record(&mut self, policy: Policy, approval: Approval) -> Result<Vec<u8>> {
         let (signature, next) = match &approval {
             Approval::Policy(signature) => (signature, None),
             Approval::Rotation {
@@ -205,7 +215,7 @@ impl Log {
                 ..
             } => (signature, Some(next_public_key.as_str())),
         };
-        let message = self.message(&policy, next)?;
+        let message = self.record_message(&policy, next)?;
         verify(self.suite, &self.key, &message, signature)?;
         let mut row = serde_json::to_vec(&(&policy, &approval))?;
         row.push(b'\n');

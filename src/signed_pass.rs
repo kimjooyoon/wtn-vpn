@@ -59,13 +59,8 @@ fn signed_access(dir: &Path, bytes: &[u8], keys: &Credentials) -> Result<Access>
 }
 
 pub fn lease(dir: &Path, bytes: &[u8], keys: &Credentials, now: u64) -> Result<Duration> {
-    // Only the preexisting paired protocol uses an operator-authenticated snapshot.
-    // Installing a pass key makes the signed envelope mandatory even for that pair.
-    let grant = if keys.suite() == V2 && !pass_pinned(dir)? {
-        serde_json::from_slice::<Access>(bytes)?
-    } else {
-        signed_access(dir, bytes, keys)?
-    };
+    ensure!(keys.suite() == V3, "v3_required");
+    let grant = signed_access(dir, bytes, keys)?;
     let issued = grant.as_of;
     let expires = grant.pass.active_until;
     ensure!(
@@ -130,19 +125,13 @@ fn existing_pass_cannot_override_a_pinned_signer() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("a");
     let peer = tmp.path().join("b");
-    for home in [&dir, &peer] {
-        identity(home)?;
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
-        let cert =
-            rcgen::CertificateParams::new(vec!["peer.wtn.invalid".into()])?.self_signed(&key)?;
-        fs::write(home.join("private.key"), key.serialize_der())?;
-        fs::write(home.join("public.der"), cert.der())?;
-    }
+    identity(&dir)?;
+    identity(&peer)?;
     let keys = Credentials::read(&dir, &peer.join("public.der"))?;
-    assert_eq!(keys.suite(), V2);
+    assert_eq!(keys.suite(), V3);
     let snapshot = json!({"state":"active","as_of":100,"pass":{"held_until":0,"active_until":200,"peer":keys.peer_id()}});
     let read = |data: &Value, now| lease(&dir, data.to_string().as_bytes(), &keys, now);
-    assert_eq!(read(&snapshot, 101)?.as_secs(), 99);
+    assert!(read(&snapshot, 101).is_err());
     assert!(read(&snapshot, 161).is_err());
     let mut wrong = snapshot.clone();
     wrong["pass"]["peer"] = json!(keys.local_id());

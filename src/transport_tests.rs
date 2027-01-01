@@ -51,7 +51,7 @@ fn identity_requires_ml_dsa() -> Result<()> {
         }
     }
     assert_eq!(
-        provider(V3)
+        provider()
             .signature_verification_algorithms
             .supported_schemes(),
         [SignatureScheme::ML_DSA_87]
@@ -77,9 +77,9 @@ fn peer_scope() {
 #[tokio::test]
 async fn hybrid_udp_round_trip() -> Result<()> {
     let (a, b) = peers();
-    assert_eq!(provider(V3).kx_groups.len(), 1);
+    assert_eq!(provider().kx_groups.len(), 1);
     assert_eq!(
-        provider(V3).kx_groups[0].name(),
+        provider().kx_groups[0].name(),
         rustls::NamedGroup::secp384r1MLKEM1024
     );
     let server = a.listen(loopback())?;
@@ -276,8 +276,8 @@ fn ready_requires_current_names_and_matching_key() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn existing_pair_is_explicit_and_mixed_pairs_are_denied() -> Result<()> {
+#[test]
+fn legacy_and_mixed_pairs_are_rejected_before_socket_creation() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let a = tmp.path().join("a");
     let b = tmp.path().join("b");
@@ -296,21 +296,11 @@ async fn existing_pair_is_explicit_and_mixed_pairs_are_denied() -> Result<()> {
             assert!(Credentials::read(&b, &public_a).is_err());
         }
     }
-    let local = Credentials::read(&a, &public_b)?;
-    let peer = Credentials::read(&b, &public_a)?;
-    assert_eq!(local.suite(), V2);
-    assert_eq!(
-        provider(V2).kx_groups[0].name(),
-        rustls::NamedGroup::X25519MLKEM768
-    );
-    let server = local.listen(loopback())?;
-    let client = peer.dial(loopback())?;
-    let exchange = async {
-        tokio::try_join!(
-            local.accept(&server),
-            peer.connect(&client, server.local_addr()?)
-        )
-    };
-    tokio::time::timeout(Duration::from_secs(5), exchange).await??;
+    for (home, peer) in [(&a, &public_b), (&b, &public_a)] {
+        assert_eq!(
+            Credentials::read(home, peer).err().unwrap().to_string(),
+            "unsupported_identity_suite"
+        );
+    }
     Ok(())
 }

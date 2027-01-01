@@ -109,6 +109,7 @@ fn authorize(
 }
 
 pub fn check(root: &Path, p: &policy::Policy, suite: Suite) -> Result<()> {
+    ensure!(suite == V3, "v3_required");
     if p.grants.is_empty() {
         return Ok(());
     }
@@ -141,11 +142,7 @@ pub fn check(root: &Path, p: &policy::Policy, suite: Suite) -> Result<()> {
             meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
             "private_mdm_state_required"
         );
-        let (name, other) = match suite {
-            V2 => ("mdm.db", "mdm-v3.db"),
-            V3 => ("mdm-v3.db", "mdm.db"),
-            _ => anyhow::bail!("unsupported_mdm_suite"),
-        };
+        let (name, other) = ("mdm-v3.db", "mdm.db");
         ensure!(
             fs::symlink_metadata(folder.join(other))
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
@@ -165,10 +162,7 @@ pub fn check(root: &Path, p: &policy::Policy, suite: Suite) -> Result<()> {
         )?;
         let tx = db.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(
-            matches!((suite, version), (V2, 0) | (V3, 3)),
-            "mdm_suite_mismatch"
-        );
+        ensure!(version == 3, "mdm_suite_mismatch");
         let (org, dept): (String, String) =
             tx.query_row("SELECT org,dept FROM scope WHERE id=1", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -192,11 +186,7 @@ pub fn check(root: &Path, p: &policy::Policy, suite: Suite) -> Result<()> {
                 |row| row.get(0),
             )?;
             let d: Value = serde_json::from_slice(&body)?;
-            let transport_matches = match suite {
-                V3 => d["posture_transport"] == "TLS1.3/secp384r1MLKEM1024/ML-DSA-87",
-                V2 => d.get("posture_transport").is_none(),
-                _ => false,
-            };
+            let transport_matches = d["posture_transport"] == "TLS1.3/secp384r1MLKEM1024/ML-DSA-87";
             ensure!(
                 d["phase"] == "active"
                     && transport_matches

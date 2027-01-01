@@ -23,7 +23,7 @@ fn graph(id: Option<&str>) -> Result<Value> {
     let Some(id) = id else {
         return Ok(
             json!({"protocol":V3.protocol,"kx":V3.kx,"authentication":V3.algorithm,
-                "existing":{"protocol":V2.protocol,"kx":V2.kx,"authentication":V2.algorithm},
+                "existing":{"protocol":V2.protocol,"historical":true,"access":false},
                 "fallback":false,"mtu":wtn_vpn::MTU,"_links":{"tasks":nodes.iter().map(links).collect::<Vec<_>>()}}),
         );
     };
