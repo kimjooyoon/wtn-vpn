@@ -1,11 +1,8 @@
 use super::*;
 use serde::Deserialize;
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    process::{Command, Stdio},
-    time::Instant,
-};
+use std::collections::BTreeMap;
+#[path = "graph_transport.rs"]
+mod transport;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,38 +28,6 @@ fn guid(s: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
-}
-
-fn get(token: &str, path: &str) -> Result<Value> {
-    let url = format!("https://graph.microsoft.com/v1.0/{path}");
-    let mut cmd = Command::new("/usr/bin/curl")
-        .env_clear()
-        .args([
-            "-q",
-            "--silent",
-            "--fail",
-            "--proto",
-            "=https",
-            "--max-time",
-            "6",
-            "--max-filesize",
-            "65536",
-            "--header",
-            "@-",
-            "--url",
-            &url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let sent = writeln!(cmd.stdin.take().unwrap(), "Authorization: Bearer {token}");
-    let response = cmd.wait_with_output()?;
-    sent?;
-    ensure!(
-        response.status.success(),
-        "graph_unavailable_issuance_denied"
-    );
-    Ok(serde_json::from_slice(&response.stdout)?)
 }
 
 fn authorize(
@@ -198,20 +163,7 @@ pub fn check(root: &Path, p: &policy::Policy, suite: Suite) -> Result<()> {
         }
         return Ok(());
     }
-    let raw = private(&root.join("graph.token"), 32768)?;
-    let token = raw.trim();
-    ensure!(
-        !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        "invalid_graph_credential"
-    );
-    let start = Instant::now();
-    authorize(&dir, p, |path| {
-        ensure!(
-            start.elapsed() < Duration::from_secs(60),
-            "graph_evaluation_timeout"
-        );
-        get(token, path)
-    })?;
+    transport::evaluate(&dir, p, || private(&root.join("graph.token"), 32768))?;
     ensure!(
         p.live(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
         "expired_during_evaluation"

@@ -22,8 +22,8 @@ use tokio::task::{AbortHandle, JoinSet};
 
 const DNS: &str = "peer.wtn.invalid";
 mod suite;
-use suite::provider;
 pub use suite::{Suite, V2, V3};
+pub use suite::{provider, uses_v3_algorithm};
 pub const MTU: u16 = 1100;
 /// The most handshakes at a time. One more ends the oldest of the network that has the most.
 const HANDSHAKES: usize = 64;

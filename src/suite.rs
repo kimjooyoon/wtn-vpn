@@ -41,7 +41,7 @@ pub(super) fn identity_suite(oid: &str) -> Result<Suite> {
         .context("unsupported_identity_suite")
 }
 
-pub(super) fn provider() -> Arc<CryptoProvider> {
+pub fn provider() -> Arc<CryptoProvider> {
     static ML87: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
         all: &[webpki::aws_lc_rs::ML_DSA_87],
         mapping: &[(SignatureScheme::ML_DSA_87, &[webpki::aws_lc_rs::ML_DSA_87])],
@@ -50,4 +50,15 @@ pub(super) fn provider() -> Arc<CryptoProvider> {
     p.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024];
     p.signature_verification_algorithms = ML87;
     Arc::new(p)
+}
+
+pub fn uses_v3_algorithm(der: &CertificateDer<'_>) -> bool {
+    let Ok(([], cert)) = x509_parser::parse_x509_certificate(der) else {
+        return false;
+    };
+    let algorithm = &cert.public_key().algorithm;
+    algorithm.algorithm.to_id_string() == V3.oid
+        && algorithm.parameters.is_none()
+        && cert.signature_algorithm == *algorithm
+        && cert.tbs_certificate.signature == *algorithm
 }
