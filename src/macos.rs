@@ -76,7 +76,7 @@ fn load(home: &Path, uid: u32, clock: u64, reserve: bool) -> Result<Access> {
     let file = home.join("trust.json");
     let mut trust: Trust = serde_json::from_slice(&fs::read(&file)?)?;
     let bytes = fs::read(home.join("policy.lines"))?;
-    let p = policy::verified(&bytes, trust.length, &trust.digest)?;
+    let (suite, p) = policy::verified(&bytes, trust.length, &trust.digest)?;
     ensure!(p.organization == trust.organization, "wrong_organization");
     let mut changed = bytes.len() != trust.length;
     if changed {
@@ -89,8 +89,22 @@ fn load(home: &Path, uid: u32, clock: u64, reserve: bool) -> Result<Access> {
         .grants
         .iter()
         .find(|g| g.device == device && g.department == trust.department);
-    let eligible = p.live(clock) && grant.is_some() && trust.attempts < p.attempt_limit;
-    if reserve && eligible {
+    // Commit a newer checkpoint even on denial. Only a usable pair consumes an attempt.
+    let ready = (|| -> Result<_> {
+        ensure!(
+            p.live(clock) && grant.is_some() && trust.attempts < p.attempt_limit,
+            "denied_expired_or_budget_exhausted"
+        );
+        let grant = grant.unwrap().clone();
+        let keys = Credentials::read(home, &home.join("peer.der"))?;
+        ensure!(keys.suite() == suite, "policy_identity_suite_mismatch");
+        ensure!(
+            keys.local_id() == device && keys.peer_id() == grant.peer_sha256,
+            "wrong_peer_pin"
+        );
+        Ok((grant, keys))
+    })();
+    if reserve && ready.is_ok() {
         trust.attempts += 1;
         changed = true;
     }
@@ -105,10 +119,7 @@ fn load(home: &Path, uid: u32, clock: u64, reserve: bool) -> Result<Access> {
         update.persist(&file)?;
         lock.sync_all()?;
     }
-    ensure!(eligible, "denied_expired_or_budget_exhausted");
-    let grant = grant.unwrap().clone();
-    let keys = Credentials::read(home, &home.join("peer.der"))?;
-    ensure!(keys.peer_id() == grant.peer_sha256, "wrong_peer_pin");
+    let (grant, keys) = ready?;
     let after = stamp(home, uid)?;
     ensure!(before[2..] == after[2..], "managed_input_changed");
     Ok(Access {

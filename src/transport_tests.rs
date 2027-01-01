@@ -27,7 +27,7 @@ fn packet(route: Route) -> Vec<u8> {
     p
 }
 #[test]
-fn identity_requires_ml_dsa_65() -> Result<()> {
+fn identity_requires_ml_dsa() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let new = tmp.path().join("new");
     let old = tmp.path().join("old");
@@ -46,15 +46,15 @@ fn identity_requires_ml_dsa_65() -> Result<()> {
         for (dir, other) in [(&new, &peer), (&old, &public)] {
             assert_eq!(
                 Credentials::read(dir, other).err().unwrap().to_string(),
-                "ml_dsa_65_identity_required"
+                "unsupported_identity_suite"
             );
         }
     }
     assert_eq!(
-        provider()
+        provider(V3)
             .signature_verification_algorithms
             .supported_schemes(),
-        [SignatureScheme::ML_DSA_65]
+        [SignatureScheme::ML_DSA_87]
     );
     Ok(())
 }
@@ -77,10 +77,10 @@ fn peer_scope() {
 #[tokio::test]
 async fn hybrid_udp_round_trip() -> Result<()> {
     let (a, b) = peers();
-    assert_eq!(provider().kx_groups.len(), 1);
+    assert_eq!(provider(V3).kx_groups.len(), 1);
     assert_eq!(
-        provider().kx_groups[0].name(),
-        rustls::NamedGroup::X25519MLKEM768
+        provider(V3).kx_groups[0].name(),
+        rustls::NamedGroup::secp384r1MLKEM1024
     );
     let server = a.listen(loopback())?;
     let client = b.dial(loopback())?;
@@ -247,4 +247,70 @@ fn the_oldest_of_the_most_crowded_network_goes_first() {
     ] {
         assert_eq!(crowded(&ips(all)), at, "{all}");
     }
+}
+
+#[test]
+fn ready_requires_current_names_and_matching_key() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let local = tmp.path().join("local");
+    let other = tmp.path().join("other");
+    identity(&local)?;
+    identity(&other)?;
+    let peer = other.join("public.der");
+    let read = || Credentials::read(&local, &peer);
+    read()?;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)?;
+    let cert =
+        rcgen::CertificateParams::new(vec!["different.invalid".into()])?.self_signed(&key)?;
+    fs::write(&peer, cert.der())?;
+    assert!(read().is_err());
+    let mut params = rcgen::CertificateParams::new(vec![DNS.into()])?;
+    params.not_after = rcgen::date_time_ymd(2005, 1, 1);
+    fs::write(&peer, params.self_signed(&key)?.der())?;
+    assert!(read().is_err());
+    let valid = rcgen::CertificateParams::new(vec![DNS.into()])?.self_signed(&key)?;
+    fs::write(&peer, valid.der())?;
+    read()?;
+    fs::write(local.join("private.key"), key.serialize_der())?;
+    assert!(read().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_pair_is_explicit_and_mixed_pairs_are_denied() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    for dir in [&a, &b] {
+        identity(dir)?;
+    }
+    let public_a = a.join("public.der");
+    let public_b = b.join("public.der");
+    for dir in [&a, &b] {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
+        let cert = rcgen::CertificateParams::new(vec![DNS.into()])?.self_signed(&key)?;
+        fs::write(dir.join("private.key"), key.serialize_der())?;
+        fs::write(dir.join("public.der"), cert.der())?;
+        if dir == &a {
+            assert!(Credentials::read(&a, &public_b).is_err());
+            assert!(Credentials::read(&b, &public_a).is_err());
+        }
+    }
+    let local = Credentials::read(&a, &public_b)?;
+    let peer = Credentials::read(&b, &public_a)?;
+    assert_eq!(local.suite(), V2);
+    assert_eq!(
+        provider(V2).kx_groups[0].name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
+    let server = local.listen(loopback())?;
+    let client = peer.dial(loopback())?;
+    let exchange = async {
+        tokio::try_join!(
+            local.accept(&server),
+            peer.connect(&client, server.local_addr()?)
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), exchange).await??;
+    Ok(())
 }

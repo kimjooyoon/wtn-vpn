@@ -177,6 +177,7 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
             let d: Value = serde_json::from_slice(&body)?;
             ensure!(
                 d["phase"] == "active"
+                    && d["posture_transport"] == "TLS1.3/secp384r1MLKEM1024/ML-DSA-87"
                     && ["expires", "posture_until"]
                         .iter()
                         .all(|k| d[*k].as_u64().is_some_and(|t| t >= p.expires_at)),

@@ -141,11 +141,15 @@ impl Document for History {
 }
 #[path = "policy_log.rs"]
 mod signed;
-use signed::{ALG, DOMAIN, KEY, PUBLIC, SIG};
+use signed::Approval;
 
 pub fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
+
+#[path = "signed_pass.rs"]
+mod pass;
+pub use pass::lease;
 
 fn archive(bytes: &[u8]) -> Result<Policy> {
     ensure!(
@@ -171,7 +175,7 @@ fn archive(bytes: &[u8]) -> Result<Policy> {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<Policy> {
+pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<(Suite, Policy)> {
     ensure!(
         bytes.len() <= MAX
             && bytes.ends_with(b"\n")
@@ -181,7 +185,8 @@ pub fn verified(bytes: &[u8], length: usize, digest: &str) -> Result<Policy> {
                 && hash(b) == digest),
         "policy_rollback_or_wrong_authority"
     );
-    signed::replay(bytes)?.head.context("no_active_revision")
+    let log = signed::replay(bytes)?;
+    Ok((log.suite, log.head.context("no_active_revision")?))
 }
 
 #[derive(Deserialize)]
@@ -191,18 +196,25 @@ struct Request {
     desired: Option<Policy>,
     plan: Option<String>,
     signature: Option<String>,
+    next_public_key: Option<String>,
+    next_signature: Option<String>,
     since: Option<String>,
 }
 
 pub fn discover() -> Value {
-    json!({"schema":schemars::schema_for!(Policy),"version":DOMAIN,"authority":ALG,
-        "enroll":{"file":PUBLIC,"raw_public_key_bytes":KEY,"historical":"wtn-vpn/v1","migrate":false},
-        "signed":{"input":"utf8(message)","algorithm":ALG,"signature":"lower_hex","bytes":SIG,"key":"external"},
-        "encryption":"X25519MLKEM768","max_lease_seconds":86400,
+    json!({"schema":schemars::schema_for!(Policy),"version":V3.domain,"authority":V3.algorithm,
+        "enroll":{"file":V3.controller,"raw_public_key_bytes":V3.key,"historical":"wtn-vpn/v1","migrate":false},
+        "existing":{"version":V2.domain,"authority":V2.algorithm,"file":V2.controller,
+            "raw_public_key_bytes":V2.key,"signature_bytes":V2.signature,"kx":V2.kx,"protocol":V2.protocol},
+        "signed":{"input":"utf8(message)","algorithm":V3.algorithm,"signature":"lower_hex","bytes":V3.signature,"key":"external"},
+        "rotation":{"root":V3.controller,"replace_root":false,"next_public_key":"lower_hex",
+        "signers":["current","next"],"input":"utf8(message)","grants":[]},
+        "encryption":V3.kx,"protocol":V3.protocol,"fallback":false,"max_lease_seconds":86400,
         "limits":{"devices":256,"ports":64,"ledger_bytes":MAX},
         "_links":{"discover":{"op":"discover"},"observe":{"op":"observe"},"watch":{"op":"watch","required":["since"]},
         "plan":{"op":"plan","required":["desired"]},"apply":{"op":"apply","required":["desired","plan","signature"]},
-        "recover":{"op":"recover","required":["desired","plan","signature"],"grants":[]}}})
+        "recover":{"op":"recover","required":["desired","plan","signature"],"grants":[]},
+        "rotate":{"op":"plan","required":["desired","next_public_key"],"grants":[]}}})
 }
 
 pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
@@ -256,55 +268,65 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     }
     if observe {
         return Ok(
-            json!({"version":DOMAIN,"changed":true,"desired":log.head,"live":live,"_links":{"watch":watch,"plan":{"op":"plan"}}}),
+            json!({"version":log.suite.domain,"algorithm":log.suite.algorithm,"changed":true,"desired":log.head,"live":live,
+                "authority_sha256":hash(&log.key),"_links":{"watch":watch,"plan":{"op":"plan"}}}),
         );
     }
     ensure!(
-        matches!(req.op.as_str(), "apply" | "recover" | "plan"),
+        matches!(req.op.as_str(), "apply" | "recover" | "rotate" | "plan"),
         "unknown_operation"
     );
     let desired = req.desired.context("missing_desired")?;
     ensure!(desired.live(now), "expired_or_future_policy");
     let unchanged = log.head.as_ref() == Some(&desired);
-    let op = if desired.grants.is_empty() {
+    let next = req.next_public_key.as_deref();
+    let op = if next.is_some() {
+        "rotate"
+    } else if desired.grants.is_empty() {
         "recover"
     } else {
         "apply"
     };
     if req.op == "plan" {
-        if unchanged {
+        if unchanged && next.is_none() {
             return Ok(json!({"changed":false,"_links":{"watch":watch}}));
         }
-        let message = log.message(&desired)?;
+        let message = log.message(&desired, next)?;
         ensure!(
-            bytes.len() + serde_json::to_vec(&desired)?.len() + 2 * SIG + 6 <= MAX,
+            bytes.len() + Approval::row_size(log.suite, &desired, next)? <= MAX,
             "log_limit"
         );
         directory::check(dir, &desired)?;
         let plan = hash(message.as_bytes());
-        return Ok(
-            json!({"changed":true,"plan":plan,"message":message,"authority_sha256":hash(&log.key),
-            "algorithm":ALG,"required":["signature"],
-            "_links":{"next":{"op":op,"plan":plan,"desired":desired},"watch":watch}}),
-        );
+        let mut result = json!({"changed":true,"plan":plan,"message":message,"authority_sha256":hash(&log.key),
+            "algorithm":log.suite.algorithm,"version":log.suite.domain,
+            "kx":log.suite.kx,"protocol":log.suite.protocol,"required":["signature"],
+            "_links":{"next":{"op":op,"plan":plan,"desired":desired},"watch":watch}});
+        if let Some(next) = next {
+            result["required"] = json!(["signature", "next_signature"]);
+            result["_links"]["next"]["next_public_key"] = json!(next);
+        }
+        return Ok(result);
     }
     ensure!(req.op == op, "wrong_operation");
     let signature = req.signature.context("missing_policy_signature")?;
     let plan = req.plan.context("missing_plan")?;
+    let approval = Approval::new(signature, req.next_public_key.clone(), req.next_signature)?;
     if unchanged {
-        ensure!(log.last == Some((plan, signature)), "plan_changed");
+        ensure!(log.last == Some((plan, approval)), "plan_changed");
     } else {
         ensure!(
-            hash(log.message(&desired)?.as_bytes()) == plan,
+            hash(log.message(&desired, next)?.as_bytes()) == plan,
             "plan_changed"
         );
-        let row = log.admit(desired.clone(), &signature)?;
+        let row = log.admit(desired.clone(), approval)?;
         directory::check(dir, &desired)?;
         bytes.extend_from_slice(&row);
         signed::persist(dir, &path, &bytes)?;
     }
     let revision = log.digest();
     Ok(json!({"changed":!unchanged,"revision":desired.revision,
+        "authority_sha256":hash(&log.key),
         "anchor":{"organization":desired.organization,"length":bytes.len(),"digest":revision},
         "_links":{"watch":{"op":"watch","since":format!("{revision}/{}",!desired.grants.is_empty())}}}))
 }

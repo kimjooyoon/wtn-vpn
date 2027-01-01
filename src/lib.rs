@@ -6,7 +6,7 @@ use quinn::{
 use rustls::{
     RootCertStore, SignatureScheme,
     crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs},
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, UnixTime},
     server::WebPkiClientVerifier,
 };
 use std::{
@@ -21,7 +21,9 @@ use std::{
 use tokio::task::{AbortHandle, JoinSet};
 
 const DNS: &str = "peer.wtn.invalid";
-const ALPN: &[u8] = b"wtn-ip/1";
+mod suite;
+use suite::provider;
+pub use suite::{Suite, V2, V3};
 pub const MTU: u16 = 1100;
 /// The most handshakes at a time. One more ends the oldest of the network that has the most.
 const HANDSHAKES: usize = 64;
@@ -42,7 +44,7 @@ fn crowded(sources: &[IpAddr]) -> usize {
 
 pub fn identity(dir: &Path) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dir)?;
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)?;
     let cert = rcgen::CertificateParams::new(vec![DNS.into()])?.self_signed(&key)?;
     for (name, bytes) in [
         ("private.key", key.serialize_der()),
@@ -60,38 +62,41 @@ pub fn identity(dir: &Path) -> Result<()> {
 }
 
 pub struct Credentials {
+    suite: Suite,
     cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
     peer: CertificateDer<'static>,
 }
-fn provider() -> Arc<CryptoProvider> {
-    let mut p = aws_lc_rs::default_provider();
-    p.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
-    static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
-        all: &[webpki::aws_lc_rs::ML_DSA_65],
-        mapping: &[(SignatureScheme::ML_DSA_65, &[webpki::aws_lc_rs::ML_DSA_65])],
-    };
-    p.signature_verification_algorithms = SIGNATURES;
-    Arc::new(p)
-}
-fn check_identity(der: &CertificateDer<'_>) -> Result<()> {
+fn check_identity(der: &CertificateDer<'_>) -> Result<Suite> {
     let (rest, cert) = x509_parser::parse_x509_certificate(der)
         .map_err(|_| anyhow::anyhow!("invalid_certificate"))?;
+    let leaf = webpki::EndEntityCert::try_from(der)?;
+    let suite = suite::identity_suite(&cert.public_key().algorithm.algorithm.to_id_string())?;
+    let algorithms = provider(suite).signature_verification_algorithms.all;
     ensure!(
         rest.is_empty()
+            && cert.issuer() == cert.subject()
             && cert.signature_algorithm == cert.tbs_certificate.signature
             && cert.signature_algorithm == cert.public_key().algorithm
             && cert.signature_value.unused_bits == 0
-            && webpki::EndEntityCert::try_from(der)
-                .and_then(|key| key.verify_signature(
-                    webpki::aws_lc_rs::ML_DSA_65,
+            && leaf
+                .verify_signature(
+                    algorithms[0],
                     cert.tbs_certificate.as_ref(),
                     &cert.signature_value.data
-                ))
+                )
                 .is_ok(),
-        "ml_dsa_65_identity_required"
+        "invalid_ml_dsa_identity"
     );
-    Ok(())
+    leaf.verify_is_valid_for_subject_name(&DNS.try_into()?)?;
+    let roots = [webpki::anchor_from_trusted_cert(der)?];
+    for usage in [
+        webpki::KeyUsage::server_auth(),
+        webpki::KeyUsage::client_auth(),
+    ] {
+        leaf.verify_for_usage(algorithms, &roots, &[], UnixTime::now(), usage, None, None)?;
+    }
+    Ok(suite)
 }
 fn transport() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
@@ -103,26 +108,54 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 impl Credentials {
+    pub fn suite(&self) -> Suite {
+        self.suite
+    }
+    pub fn local_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(self.cert.as_ref()))
+    }
     pub fn peer_id(&self) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(self.peer.as_ref()))
     }
     pub fn read(dir: &Path, peer: &Path) -> Result<Self> {
+        let home = fs::symlink_metadata(dir)?;
+        ensure!(
+            home.is_dir() && home.permissions().mode() & 0o077 == 0,
+            "private_identity_directory_required"
+        );
         let path = dir.join("private.key");
         let file = fs::symlink_metadata(&path)?;
         ensure!(
-            file.is_file() && file.permissions().mode() & 0o077 == 0,
+            file.is_file() && file.len() <= 16384 && file.permissions().mode() & 0o077 == 0,
             "private_key_requires_owner_only_access"
         );
-        let cert = CertificateDer::from(fs::read(dir.join("public.der"))?);
-        let peer = CertificateDer::from(fs::read(peer)?);
+        let certificate = |path: &Path| -> Result<CertificateDer<'static>> {
+            let m = fs::symlink_metadata(path)?;
+            ensure!(
+                m.is_file() && m.len() <= 16384 && m.permissions().mode() & 0o022 == 0,
+                "unsafe_identity_certificate"
+            );
+            Ok(CertificateDer::from(fs::read(path)?))
+        };
+        let cert = certificate(&dir.join("public.der"))?;
+        let peer = certificate(peer)?;
         ensure!(cert != peer, "peer_must_have_its_own_identity");
-        check_identity(&cert)?;
-        check_identity(&peer)?;
+        let suite = check_identity(&cert)?;
+        ensure!(check_identity(&peer)? == suite, "mixed_identity_suites");
+        let key = PrivatePkcs8KeyDer::from(fs::read(path)?);
+        rustls::sign::CertifiedKey::from_der(
+            vec![cert.clone()],
+            key.clone_key().into(),
+            &provider(suite),
+        )?
+        .keys_match()?;
         Ok(Self {
             cert,
             peer,
-            key: fs::read(path)?.into(),
+            key,
+            suite,
         })
     }
     fn trust(&self) -> Result<RootCertStore> {
@@ -131,14 +164,16 @@ impl Credentials {
         Ok(roots)
     }
     pub fn listen(&self, addr: SocketAddr) -> Result<Endpoint> {
-        let verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(self.trust()?), provider())
-                .build()?;
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider())
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(self.trust()?),
+            provider(self.suite),
+        )
+        .build()?;
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider(self.suite))
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![self.cert.clone()], self.key.clone_key().into())?;
-        tls.alpn_protocols = vec![ALPN.to_vec()];
+        tls.alpn_protocols = vec![self.suite.protocol.as_bytes().to_vec()];
         tls.send_tls13_tickets = 0;
         let mut config =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
@@ -146,14 +181,14 @@ impl Credentials {
         Ok(Endpoint::server(config, addr)?)
     }
     pub fn dial(&self, bind: SocketAddr) -> Result<Endpoint> {
-        self.client(bind, provider())
+        self.client(bind, provider(self.suite))
     }
     fn client(&self, bind: SocketAddr, crypto: Arc<CryptoProvider>) -> Result<Endpoint> {
         let mut tls = rustls::ClientConfig::builder_with_provider(crypto)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(self.trust()?)
             .with_client_auth_cert(vec![self.cert.clone()], self.key.clone_key().into())?;
-        tls.alpn_protocols = vec![ALPN.to_vec()];
+        tls.alpn_protocols = vec![self.suite.protocol.as_bytes().to_vec()];
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         config.transport_config(transport());
         let mut endpoint = Endpoint::client(bind)?;

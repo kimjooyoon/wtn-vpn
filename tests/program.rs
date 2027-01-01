@@ -15,11 +15,11 @@ fn each_answer_and_each_error_is_one_value() {
     };
     let (done, home) = run(&[]);
     assert!(done && home["_links"]["tasks"].is_array(), "{home}");
-    assert_eq!(home["authentication"], "ML-DSA-65");
+    assert_eq!(home["authentication"], "ML-DSA-87");
     let (done, policy) = run(&["control"]);
     assert!(done);
-    assert_eq!(policy["version"], "wtn-vpn/v2");
-    assert_eq!(policy["signed"]["algorithm"], "ML-DSA-65");
+    assert_eq!(policy["version"], "wtn-vpn/v3");
+    assert_eq!(policy["signed"]["algorithm"], "ML-DSA-87");
     assert_eq!(policy["enroll"]["migrate"], false);
     let (done, made) = run(&["identity", "a"]);
     assert!(

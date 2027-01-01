@@ -1,8 +1,8 @@
 use super::*;
-use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 
 fn pair(seed: u8) -> PqdsaKeyPair {
-    PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[seed; 32]).unwrap()
+    PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &[seed; 32]).unwrap()
 }
 
 fn initial() -> Value {
@@ -30,7 +30,7 @@ fn enrollment_and_signed_intent_are_independent() -> Result<()> {
         plan["message"]
             .as_str()
             .unwrap()
-            .replace("wtn-vpn/v2", "wtn-vpn/v1")
+            .replace("wtn-vpn/v3", "wtn-vpn/v1")
     );
     swapped["plan"] = json!(hash(swapped["message"].as_str().unwrap().as_bytes()));
     for bad in [
@@ -55,7 +55,10 @@ fn enrollment_and_signed_intent_are_independent() -> Result<()> {
     let i = bad.len() - 4;
     bad[i] = if bad[i] == b'0' { b'1' } else { b'0' };
     assert!(verified(&bad, bad.len(), &hash(&bad)).is_err());
-    fs::write(dir.path().join(PUBLIC), pair(6).public_key().as_ref())?;
+    fs::write(
+        dir.path().join(V3.controller),
+        pair(6).public_key().as_ref(),
+    )?;
     assert!(run(&valid).is_err());
     assert_eq!(fs::read(&path)?, log);
     Ok(())
@@ -88,16 +91,19 @@ fn legacy_policy_replay_cannot_grant() -> Result<()> {
 }
 
 pub(crate) fn enroll(dir: &Path) -> Result<()> {
-    fs::write(dir.join(PUBLIC), pair(4).public_key().as_ref())?;
+    fs::write(dir.join(V3.controller), pair(4).public_key().as_ref())?;
     Ok(())
 }
 
 pub(crate) fn sign(plan: &Value, seed: u8) -> Result<Value> {
     let mut next = plan["_links"]["next"].clone();
-    let mut signature = vec![0; SIG];
+    let mut signature = vec![0; V3.signature];
     let message = plan["message"].as_str().context("no_plan")?.as_bytes();
     assert_eq!(hash(message), plan["plan"]);
-    assert_eq!(pair(seed).sign(message, &mut signature).unwrap(), SIG);
+    assert_eq!(
+        pair(seed).sign(message, &mut signature).unwrap(),
+        V3.signature
+    );
     next["signature"] = json!(lines::to_hex(&signature));
     Ok(next)
 }
@@ -146,7 +152,7 @@ fn signed_transitions() -> Result<()> {
     assert!(run(&stale, 12).is_err());
     let digest = hash(&original);
     let mut log = fs::read(path)?;
-    let latest = verified(&log, original.len(), &digest)?;
+    let (_, latest) = verified(&log, original.len(), &digest)?;
     assert!(latest.grants.is_empty());
     assert_eq!(latest.revision, 2);
     let revoked = hash(&log);
@@ -157,7 +163,7 @@ fn signed_transitions() -> Result<()> {
             "{end}"
         );
     }
-    assert!(verified(&log, log.len(), &revoked)?.grants.is_empty());
+    assert!(verified(&log, log.len(), &revoked)?.1.grants.is_empty());
     let observed = run(watch, 12)?;
     assert_eq!(observed["changed"], true);
     assert_eq!(observed["live"], false);
@@ -166,5 +172,148 @@ fn signed_transitions() -> Result<()> {
     let pos = log.windows(4).rposition(|v| v == b"hire").unwrap();
     log[pos] = b'f';
     assert!(verified(&log, original.len(), &digest).is_err());
+    Ok(())
+}
+
+#[test]
+fn signed_rotation_keeps_root_and_retires_authority() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    enroll(dir.path())?;
+    let file = dir.path().join("policy.lines");
+    let root = dir.path().join(V3.controller);
+    let run = |v: &Value| execute(dir.path(), v.to_string().as_bytes(), 11);
+    let grant = json!({"department":"dev","device":"a".repeat(64),"peer_sha256":"b".repeat(64),
+        "local":"10.0.0.2","remote":"10.0.0.1","endpoint":"192.0.2.1:443","tcp":[443],"udp":[]});
+    let key = |seed| hex::encode(pair(seed).public_key().as_ref());
+    let mut desired = initial();
+    let rotation = |policy: &Value, next: &str| {
+        run(&json!({
+            "op":"plan","desired":policy,"next_public_key":next
+        }))
+    };
+    assert!(rotation(&desired, &key(5)).is_err());
+    desired["grants"] = json!([grant]);
+    let plan = run(&json!({"op":"plan","desired":desired}))?;
+    run(&sign(&plan, 4)?)?;
+    let original = fs::read(&file)?;
+    desired["revision"] = json!(2);
+    assert!(rotation(&desired, &key(5)).is_err());
+    desired["grants"] = json!([]);
+    for bad in [
+        key(4),
+        key(5).to_ascii_uppercase(),
+        "00".repeat(V3.key),
+        key(5)[..32].into(),
+    ] {
+        assert!(rotation(&desired, &bad).is_err());
+    }
+    let plan = rotation(&desired, &key(5))?;
+    assert_eq!(plan["required"], json!(["signature", "next_signature"]));
+    let mut apply = sign(&plan, 4)?;
+    assert_eq!(apply["op"], "rotate");
+    assert!(run(&apply).is_err());
+    apply["next_signature"] = sign(&plan, 5)?["signature"].clone();
+    for (name, value) in [
+        ("next_signature", apply["signature"].clone()),
+        ("signature", apply["next_signature"].clone()),
+        ("next_public_key", json!(key(6))),
+        ("op", json!("recover")),
+    ] {
+        let mut bad = apply.clone();
+        bad[name] = value;
+        assert!(run(&bad).is_err());
+        assert_eq!(fs::read(&file)?, original);
+    }
+    let out = run(&apply)?;
+    assert_eq!(run(&apply)?["changed"], false);
+    assert_eq!(fs::read(&root)?, pair(4).public_key().as_ref());
+    assert_eq!(out["authority_sha256"], hash(pair(5).public_key().as_ref()));
+    let observe = json!({"op":"observe"});
+    assert_eq!(run(&observe)?["live"], false);
+    let rotated = fs::read(&file)?;
+    let read = |log: &[u8]| verified(log, original.len(), &hash(&original));
+    assert!(read(&rotated)?.1.grants.is_empty());
+    let mut tampered = rotated.clone();
+    let at = tampered.len() - 6;
+    tampered[at] = if tampered[at] == b'1' { b'2' } else { b'1' };
+    assert!(read(&tampered).is_err());
+    desired["revision"] = json!(3);
+    assert!(rotation(&desired, &key(4)).is_err());
+    desired["grants"] = json!([grant]);
+    let plan = run(&json!({"op":"plan","desired":desired}))?;
+    assert_eq!(plan["authority_sha256"], out["authority_sha256"]);
+    assert!(run(&sign(&plan, 4)?).is_err());
+    run(&sign(&plan, 5)?)?;
+    assert_eq!(run(&observe)?["live"], true);
+    let log = fs::read(&file)?;
+    assert_eq!(read(&log)?.1.revision, 3);
+    assert!(verified(&original, rotated.len(), &hash(&rotated)).is_err());
+    fs::write(&root, pair(5).public_key().as_ref())?;
+    assert_eq!(run(&observe).unwrap_err().to_string(), "controller_changed");
+    Ok(())
+}
+
+#[test]
+fn v2_checkpoint_replays_but_never_selects_a_different_root() -> Result<()> {
+    use aws_lc_rs::signature::ML_DSA_65_SIGNING;
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let old = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    let key = old.public_key().as_ref();
+    fs::write(dir.path().join(V2.controller), key)?;
+    let header = format!("wtn-vpn/v2 ML-DSA-65 {}\n", hex::encode(key));
+    let policy: Policy = serde_json::from_value(initial())?;
+    let message =
+        serde_json::to_vec(&("wtn-vpn/v2", "ML-DSA-65", hash(header.as_bytes()), &policy))?;
+    let mut sig = vec![0; 3309];
+    assert_eq!(old.sign(&message, &mut sig).unwrap(), 3309);
+    let log = format!(
+        "{header}{}\n",
+        serde_json::to_string(&(&policy, hex::encode(sig)))?
+    );
+    let file = dir.path().join("policy.lines");
+    fs::write(&file, &log)?;
+    let bytes = log.as_bytes();
+    assert_eq!(verified(bytes, bytes.len(), &hash(bytes))?, (V2, policy));
+    let observe = || execute(dir.path(), br#"{"op":"observe"}"#.as_slice(), 11);
+    assert_eq!(observe()?["algorithm"], V2.algorithm);
+    enroll(dir.path())?;
+    assert_eq!(
+        observe().unwrap_err().to_string(),
+        "ambiguous_pqc_enrollment"
+    );
+    fs::remove_file(dir.path().join(V2.controller))?;
+    assert_eq!(observe().unwrap_err().to_string(), "controller_changed");
+    assert_eq!(fs::read(file)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn v3_policy_binds_transport_and_version() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    enroll(dir.path())?;
+    let run = |r: &Value| execute(dir.path(), r.to_string().as_bytes(), 11);
+    let plan = run(&json!({"op":"plan","desired":initial()}))?;
+    let message = plan["message"].as_str().unwrap();
+    for (identifier, wrong) in [
+        (V3.domain, V2.domain),
+        (V3.algorithm, V2.algorithm),
+        (V3.protocol, V2.protocol),
+        (V3.kx, V2.kx),
+    ] {
+        assert!(message.contains(identifier));
+        let mut changed = plan.clone();
+        changed["message"] = json!(message.replace(identifier, wrong));
+        changed["plan"] = json!(hash(changed["message"].as_str().unwrap().as_bytes()));
+        let mut req = sign(&changed, 4)?;
+        req["plan"] = plan["plan"].clone();
+        assert_eq!(
+            run(&req).unwrap_err().to_string(),
+            "invalid_policy_signature"
+        );
+    }
+    assert!(!dir.path().join("policy.lines").exists());
     Ok(())
 }

@@ -14,7 +14,7 @@ use std::{
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use wtn_vpn::{Credentials, Route, identity};
+use wtn_vpn::{Credentials, Route, Suite, V2, V3, identity};
 
 fn graph(id: Option<&str>) -> Result<Value> {
     let graph: Value = serde_json::from_str(include_str!("../spec/graph.json"))?;
@@ -22,7 +22,9 @@ fn graph(id: Option<&str>) -> Result<Value> {
     let links = |n: &Value| json!({"href":format!("vpn:{}",n["id"].as_str().unwrap()),"argv":["wtn-vpn","graph",n["id"]],"op":n["op"]});
     let Some(id) = id else {
         return Ok(
-            json!({"protocol":"wtn-ip/1","kx":"X25519MLKEM768","authentication":"ML-DSA-65","mtu":wtn_vpn::MTU,"_links":{"tasks":nodes.iter().map(links).collect::<Vec<_>>()}}),
+            json!({"protocol":V3.protocol,"kx":V3.kx,"authentication":V3.algorithm,
+                "existing":{"protocol":V2.protocol,"kx":V2.kx,"authentication":V2.algorithm},
+                "fallback":false,"mtu":wtn_vpn::MTU,"_links":{"tasks":nodes.iter().map(links).collect::<Vec<_>>()}}),
         );
     };
     let current = nodes
@@ -38,24 +40,6 @@ fn graph(id: Option<&str>) -> Result<Value> {
         "requires":nodes.iter().filter(|n|requires(current,n["id"].as_str().unwrap())).map(links).collect::<Vec<_>>(),
         "enables":nodes.iter().filter(|n|requires(n,id)).map(links).collect::<Vec<_>>(),
         "home":{"argv":["wtn-vpn"]}}}))
-}
-
-fn lease(value: &Value, peer: &str, now: u64) -> Result<Duration> {
-    let issued = value["as_of"].as_u64().context("missing_chain_timestamp")?;
-    let expires = value["pass"]["active_until"]
-        .as_u64()
-        .context("missing_expiry")?;
-    ensure!(
-        issued <= now && now - issued <= 60 && expires > now && expires - now <= 31536000,
-        "stale_or_expired_access"
-    );
-    ensure!(
-        value["state"] == "active"
-            && value["pass"]["held_until"] == 0
-            && value["pass"]["peer"] == peer,
-        "access_rejected"
-    );
-    Ok(Duration::from_secs(expires - now))
 }
 
 async fn run() -> Result<Value> {
@@ -88,7 +72,9 @@ async fn run() -> Result<Value> {
             identity(dir)?;
             let public = dir.join("public.der");
             Ok(
-                json!({"public":public,"peer":format!("{:x}",Sha256::digest(fs::read(&public)?)),"_links":{"next":{"argv":["wtn-vpn","graph","listen"]}}}),
+                json!({"public":public,"peer":format!("{:x}",Sha256::digest(fs::read(&public)?)),
+                    "authentication":V3.algorithm,"kx":V3.kx,"protocol":V3.protocol,
+                    "_links":{"next":{"argv":["wtn-vpn","graph","listen"]}}}),
             )
         }
         [
@@ -110,12 +96,13 @@ async fn run() -> Result<Value> {
             let deadline = if let Some(path) = rest.first() {
                 let meta = fs::symlink_metadata(path)?;
                 ensure!(
-                    meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+                    meta.is_file() && meta.len() <= 65536 && meta.permissions().mode() & 0o077 == 0,
                     "expected_operator_only_pass_file"
                 );
-                let grant: Value = serde_json::from_slice(&fs::read(path)?)?;
+                let grant = fs::read(path)?;
                 let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-                Some(tokio::time::Instant::now() + lease(&grant, &credentials.peer_id(), now)?)
+                let duration = policy::lease(Path::new(dir), &grant, &credentials, now)?;
+                Some(tokio::time::Instant::now() + duration)
             } else {
                 None
             };
@@ -143,7 +130,9 @@ async fn run() -> Result<Value> {
                 let dev = route.device()?;
                 println!(
                     "{}",
-                    json!({"state":"up","peer":credentials.peer_id(),"kx":"X25519MLKEM768","local":local,"remote":remote})
+                    json!({"state":"up","peer":credentials.peer_id(),"kx":credentials.suite().kx,
+                        "authentication":credentials.suite().algorithm,"protocol":credentials.suite().protocol,
+                        "local":local,"remote":remote})
                 );
                 tunnel.forward(route, &dev).await
             };
@@ -197,14 +186,4 @@ fn fault(error: &anyhow::Error) -> Value {
         fault["said"] = said.into();
     }
     fault
-}
-#[test]
-fn pass_requires_fresh_matching_peer() {
-    let grant =
-        json!({"state":"active","as_of":100,"pass":{"held_until":0,"active_until":200,"peer":"a"}});
-    assert_eq!(lease(&grant, "a", 101).unwrap().as_secs(), 99);
-    for t in [99, 161, 200] {
-        assert!(lease(&grant, "a", t).is_err());
-    }
-    assert!(lease(&grant, "b", 101).is_err());
 }
