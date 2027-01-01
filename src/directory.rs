@@ -108,7 +108,7 @@ fn authorize(
     Ok(())
 }
 
-pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
+pub fn check(root: &Path, p: &policy::Policy, suite: Suite) -> Result<()> {
     if p.grants.is_empty() {
         return Ok(());
     }
@@ -141,7 +141,19 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
             meta.is_dir() && meta.permissions().mode() & 0o077 == 0,
             "private_mdm_state_required"
         );
-        let path = folder.join("mdm.db");
+        let (name, other) = match suite {
+            V2 => ("mdm.db", "mdm-v3.db"),
+            V3 => ("mdm-v3.db", "mdm.db"),
+            _ => anyhow::bail!("unsupported_mdm_suite"),
+        };
+        ensure!(
+            fs::symlink_metadata(folder.join(other))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "mdm_suite_mismatch"
+        );
+        // Resolve the platform temporary root before SQLite applies NOFOLLOW.
+        // The state directory and database themselves must be regular entries.
+        let path = folder.canonicalize()?.join(name);
         let meta = fs::symlink_metadata(&path)?;
         ensure!(
             meta.is_file() && meta.permissions().mode() & 0o077 == 0,
@@ -149,9 +161,14 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
         );
         let mut db = rusqlite::Connection::open_with_flags(
             path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         let tx = db.transaction()?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(
+            matches!((suite, version), (V2, 0) | (V3, 3)),
+            "mdm_suite_mismatch"
+        );
         let (org, dept): (String, String) =
             tx.query_row("SELECT org,dept FROM scope WHERE id=1", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -175,9 +192,14 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
                 |row| row.get(0),
             )?;
             let d: Value = serde_json::from_slice(&body)?;
+            let transport_matches = match suite {
+                V3 => d["posture_transport"] == "TLS1.3/secp384r1MLKEM1024/ML-DSA-87",
+                V2 => d.get("posture_transport").is_none(),
+                _ => false,
+            };
             ensure!(
                 d["phase"] == "active"
-                    && d["posture_transport"] == "TLS1.3/secp384r1MLKEM1024/ML-DSA-87"
+                    && transport_matches
                     && ["expires", "posture_until"]
                         .iter()
                         .all(|k| d[*k].as_u64().is_some_and(|t| t >= p.expires_at)),
@@ -204,6 +226,65 @@ pub fn check(root: &Path, p: &policy::Policy) -> Result<()> {
         p.live(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
         "expired_during_evaluation"
     );
+    Ok(())
+}
+
+#[test]
+fn mdm_posture_is_bound_to_controller_suite() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let folder = dir.join("mdm");
+    fs::create_dir(&folder)?;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let pin = "a".repeat(64);
+    let client = "b".repeat(64);
+    let bindings = dir.join("bindings.json");
+    fs::write(
+        &bindings,
+        serde_json::to_vec(&json!({"organization":"mdm.org","devices":{
+            (client.as_str()):{"device_id":pin,"user_id":"test","department":"eng"}
+        }}))?,
+    )?;
+    fs::set_permissions(&bindings, fs::Permissions::from_mode(0o600))?;
+    let policy: policy::Policy = serde_json::from_value(
+        json!({"organization":"mdm.org","reason":"test","revision":1,
+        "issued_at":now,"expires_at":now+120,"attempt_limit":2,"grants":[{"device":client,"department":"eng",
+        "local":"10.0.0.1","remote":"10.0.0.2","endpoint":"192.0.2.1:443","peer_sha256":"c".repeat(64),
+        "tcp":[443],"udp":[]}]}),
+    )?;
+    let file = folder.join("mdm-v3.db");
+    let db = rusqlite::Connection::open(&file)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    db.execute_batch(
+        "CREATE TABLE scope(id,org,dept);
+        INSERT INTO scope VALUES (1,'mdm.org','eng');
+        CREATE TABLE devices(pin PRIMARY KEY,body);",
+    )?;
+    let write = |value: &Value| -> Result<()> {
+        db.execute(
+            "INSERT OR REPLACE INTO devices VALUES (?1,?2)",
+            rusqlite::params![pin, serde_json::to_vec(value)?],
+        )?;
+        Ok(())
+    };
+    let mut state = json!({"phase":"active","expires":now+360,"posture_until":now+240});
+    write(&state)?;
+    assert!(check(dir, &policy, V3).is_err());
+    db.pragma_update(None, "user_version", 3)?;
+    assert!(check(dir, &policy, V3).is_err());
+    state["posture_transport"] = json!("TLS1.3/mtls/wtn-mdm/v2");
+    write(&state)?;
+    assert!(check(dir, &policy, V3).is_err());
+    state["posture_transport"] = json!("TLS1.3/secp384r1MLKEM1024/ML-DSA-87");
+    write(&state)?;
+    check(dir, &policy, V3)?;
+    assert!(check(dir, &policy, V2).is_err());
+    db.pragma_update(None, "user_version", 0)?;
+    assert!(check(dir, &policy, V3).is_err());
+    drop(db);
+    fs::rename(file, folder.join("mdm.db"))?;
+    assert!(check(dir, &policy, V2).is_err());
     Ok(())
 }
 

@@ -104,6 +104,10 @@ async fn run() -> Result<Value> {
                 let duration = policy::lease(Path::new(dir), &grant, &credentials, now)?;
                 Some(tokio::time::Instant::now() + duration)
             } else {
+                ensure!(
+                    *role != "listen" || !policy::pass_pinned(Path::new(dir))?,
+                    "signed_pass_required"
+                );
                 None
             };
             let forward = async {

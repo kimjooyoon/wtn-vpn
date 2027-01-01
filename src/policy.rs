@@ -149,7 +149,7 @@ pub fn hash(data: &[u8]) -> String {
 
 #[path = "signed_pass.rs"]
 mod pass;
-pub use pass::lease;
+pub use pass::{lease, pass_pinned};
 
 fn archive(bytes: &[u8]) -> Result<Policy> {
     ensure!(
@@ -202,19 +202,29 @@ struct Request {
 }
 
 pub fn discover() -> Value {
-    json!({"schema":schemars::schema_for!(Policy),"version":V3.domain,"authority":V3.algorithm,
-        "enroll":{"file":V3.controller,"raw_public_key_bytes":V3.key,"historical":"wtn-vpn/v1","migrate":false},
+    discovery(V3)
+}
+
+fn discovery(suite: Suite) -> Value {
+    let mut value = json!({"schema":schemars::schema_for!(Policy),"version":suite.domain,"authority":suite.algorithm,
+        "enroll":{"file":suite.controller,"raw_public_key_bytes":suite.key,"historical":"wtn-vpn/v1","migrate":false},
         "existing":{"version":V2.domain,"authority":V2.algorithm,"file":V2.controller,
             "raw_public_key_bytes":V2.key,"signature_bytes":V2.signature,"kx":V2.kx,"protocol":V2.protocol},
-        "signed":{"input":"utf8(message)","algorithm":V3.algorithm,"signature":"lower_hex","bytes":V3.signature,"key":"external"},
+        "signed":{"input":"utf8(message)","algorithm":suite.algorithm,"signature":"lower_hex","bytes":suite.signature,"key":"external"},
         "rotation":{"root":V3.controller,"replace_root":false,"next_public_key":"lower_hex",
         "signers":["current","next"],"input":"utf8(message)","grants":[]},
-        "encryption":V3.kx,"protocol":V3.protocol,"fallback":false,"max_lease_seconds":86400,
+        "encryption":suite.kx,"protocol":suite.protocol,"fallback":false,"max_lease_seconds":86400,
         "limits":{"devices":256,"ports":64,"ledger_bytes":MAX},
         "_links":{"discover":{"op":"discover"},"observe":{"op":"observe"},"watch":{"op":"watch","required":["since"]},
         "plan":{"op":"plan","required":["desired"]},"apply":{"op":"apply","required":["desired","plan","signature"]},
         "recover":{"op":"recover","required":["desired","plan","signature"],"grants":[]},
-        "rotate":{"op":"plan","required":["desired","next_public_key"],"grants":[]}}})
+        "rotate":{"op":"plan","required":["desired","next_public_key"],"grants":[]}}});
+    if suite == V2 {
+        value.as_object_mut().unwrap().remove("rotation");
+        value.as_object_mut().unwrap().remove("existing");
+        value["_links"].as_object_mut().unwrap().remove("rotate");
+    }
+    value
 }
 
 pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
@@ -222,7 +232,14 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     input.take(262145).read_to_end(&mut data)?;
     ensure!(data.len() <= 262144, "oversized_input");
     let req: Request = serde_json::from_slice(&data)?;
-    if req.op == "discover" {
+    if req.op == "discover"
+        && [V2.controller, V3.controller, "policy.lines"]
+            .iter()
+            .all(|name| {
+                fs::symlink_metadata(dir.join(name))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+    {
         return Ok(discover());
     }
     let m = fs::symlink_metadata(dir)?;
@@ -247,6 +264,9 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
     }
     let observe = matches!(req.op.as_str(), "observe" | "watch");
     if bytes.starts_with(b"key ") {
+        if req.op == "discover" {
+            return Ok(discover());
+        }
         ensure!(observe, "pqc_enrollment_required");
         let current = archive(&bytes)?;
         let since = hash(&bytes);
@@ -257,6 +277,9 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
         );
     }
     let mut log = signed::controller(dir, &mut bytes)?;
+    if req.op == "discover" {
+        return Ok(discovery(log.suite));
+    }
     let live = log
         .head
         .as_ref()
@@ -296,7 +319,7 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
             bytes.len() + Approval::row_size(log.suite, &desired, next)? <= MAX,
             "log_limit"
         );
-        directory::check(dir, &desired)?;
+        directory::check(dir, &desired, log.suite)?;
         let plan = hash(message.as_bytes());
         let mut result = json!({"changed":true,"plan":plan,"message":message,"authority_sha256":hash(&log.key),
             "algorithm":log.suite.algorithm,"version":log.suite.domain,
@@ -320,7 +343,7 @@ pub fn execute(dir: &Path, input: impl Read, now: u64) -> Result<Value> {
             "plan_changed"
         );
         let row = log.admit(desired.clone(), approval)?;
-        directory::check(dir, &desired)?;
+        directory::check(dir, &desired, log.suite)?;
         bytes.extend_from_slice(&row);
         signed::persist(dir, &path, &bytes)?;
     }

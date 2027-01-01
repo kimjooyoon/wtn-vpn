@@ -278,6 +278,21 @@ fn v2_checkpoint_replays_but_never_selects_a_different_root() -> Result<()> {
     assert_eq!(verified(bytes, bytes.len(), &hash(bytes))?, (V2, policy));
     let observe = || execute(dir.path(), br#"{"op":"observe"}"#.as_slice(), 11);
     assert_eq!(observe()?["algorithm"], V2.algorithm);
+    let discovery = execute(dir.path(), br#"{"op":"discover"}"#.as_slice(), 11)?;
+    assert_eq!(discovery["version"], V2.domain);
+    assert_eq!(discovery["signed"]["bytes"], V2.signature);
+    assert!(discovery["_links"].get("rotate").is_none());
+    let mut next = initial();
+    next["revision"] = json!(2);
+    next["grants"] = json!([]);
+    let rotate = json!({"op":"plan","desired":next,"next_public_key":hex::encode(key)});
+    assert_eq!(
+        execute(dir.path(), rotate.to_string().as_bytes(), 11)
+            .unwrap_err()
+            .to_string(),
+        "v3_rotation_required"
+    );
+    assert_eq!(fs::read(&file)?, bytes);
     enroll(dir.path())?;
     assert_eq!(
         observe().unwrap_err().to_string(),
@@ -286,6 +301,30 @@ fn v2_checkpoint_replays_but_never_selects_a_different_root() -> Result<()> {
     fs::remove_file(dir.path().join(V2.controller))?;
     assert_eq!(observe().unwrap_err().to_string(), "controller_changed");
     assert_eq!(fs::read(file)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn native_policy_cannot_return_to_a_v2_controller() -> Result<()> {
+    use aws_lc_rs::signature::ML_DSA_65_SIGNING;
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    enroll(dir.path())?;
+    let run = |r: &Value| execute(dir.path(), r.to_string().as_bytes(), 11);
+    let plan = run(&json!({"op":"plan","desired":initial()}))?;
+    run(&sign(&plan, 4)?)?;
+    let file = dir.path().join("policy.lines");
+    let record = fs::read(&file)?;
+    let old = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    fs::remove_file(dir.path().join(V3.controller))?;
+    fs::write(dir.path().join(V2.controller), old.public_key().as_ref())?;
+    for op in ["discover", "observe", "plan", "apply", "recover"] {
+        assert_eq!(
+            run(&json!({"op":op})).unwrap_err().to_string(),
+            "controller_changed"
+        );
+    }
+    assert_eq!(fs::read(file)?, record);
     Ok(())
 }
 

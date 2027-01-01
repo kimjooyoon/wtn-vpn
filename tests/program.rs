@@ -1,9 +1,10 @@
-use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 #[cfg(not(feature = "managed"))]
 #[test]
 fn each_answer_and_each_error_is_one_value() {
+    use serde_json::{Value, json};
+    use std::process::Command;
     let dir = tempfile::tempdir().unwrap();
     let run = |words: &[&str]| -> (bool, Value) {
         let mut call = Command::new(env!("CARGO_BIN_EXE_wtn-vpn"));

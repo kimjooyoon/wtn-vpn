@@ -164,6 +164,7 @@ impl Log {
     pub fn message(&self, policy: &Policy, next: Option<&str>) -> Result<String> {
         policy.check(self.head.as_ref())?;
         if let Some(next) = next {
+            ensure!(self.suite == V3, "v3_rotation_required");
             let key = hex(next, self.suite.key)?;
             parse_key(self.suite, &key)?;
             ensure!(
@@ -182,16 +183,6 @@ impl Log {
                 V3.protocol,
                 V3.kx,
                 if next.is_some() { "rotate" } else { "policy" },
-                self.digest(),
-                next,
-                policy,
-            ))?);
-        }
-        if let Some(next) = next {
-            return Ok(serde_json::to_string(&(
-                V2.domain,
-                V2.algorithm,
-                "rotate",
                 self.digest(),
                 next,
                 policy,
